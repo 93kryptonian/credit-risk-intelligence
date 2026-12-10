@@ -1,7 +1,8 @@
 # Low-level design
 
 Status: Phase 0 design. Module layout, interfaces and sequences for the MVP.
-Not implemented.
+The backend is not implemented; the ML library interfaces in section 2 are
+(Phase 1 Batch 1).
 
 ## 1. Backend package layout
 
@@ -59,6 +60,38 @@ class QueueSelector(Protocol):
 `ModelRuntime` holds loaded bundles keyed by model version ID. It verifies
 the bundle sha256 and library versions on load and swaps atomically on
 promotion. Requests in flight keep the runtime they started with.
+
+### Implemented ML library interfaces (Phase 1 Batch 1)
+
+The backend modules above will wrap these; they are the parts that exist.
+
+```python
+# creditrisk_ml.contract
+class FeatureContract:                       # frozen; serialised as feature_contract.json
+    def validate(self, inputs: pd.DataFrame) -> ValidatedInput: ...  # raises InputValidationError
+    def build_model_matrix(self, validated: pd.DataFrame) -> pd.DataFrame: ...  # ValidatedInput.frame
+
+# creditrisk_ml.bundle
+def load_bundle(path, expected_manifest_sha256: str, *, check_runtime: bool = True) -> ModelBundle: ...
+def export_bundle(...) -> ExportedBundle:   # refuses an existing directory
+
+# creditrisk_ml.inference
+class PDScorer:
+    def __init__(self, bundle: ModelBundle, clock: Callable[[], str] = ...): ...  # ISO-8601 UTC
+    def score(self, inputs: pd.DataFrame, request_ids: Sequence[object] | None = None) -> list[ScoreResult]: ...
+    def score_one(self, record: Mapping[str, object], request_id: str | None = None) -> ScoreResult: ...
+    def score_frame(self, inputs: pd.DataFrame, request_ids: Sequence[object] | None = None) -> pd.DataFrame: ...
+```
+
+Mapping to the target interfaces: `FeatureContract.validate` plus
+`features.derive_features` is the `FeatureBuilder`; `PDScorer` is the
+`Scorer` without explanations. `ModelScore.scorecard_points` is
+`ScoreResult.raw_score` for the scorecard family. `Explainer`,
+`ModelRuntime` and the registry lookup that supplies the trusted digest are
+Batch 2. Errors: `InputValidationError` (field-level list, maps to 422),
+`BundleIntegrityError`, `BundleFormatError`, `UnsupportedBundleVersionError`,
+`EnvironmentMismatchError`, `ScoringError`; all derive from
+`CreditRiskMLError`.
 
 ## 3. Online scoring sequence
 

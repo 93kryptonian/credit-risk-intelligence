@@ -1,5 +1,5 @@
-"""Tests for src/calibration.py and the scorecard integer score (protocol:
-docs/reproducibility/step1b-calibration-protocol.md)."""
+"""Tests for creditrisk_ml.calibration and the scorecard integer score (protocol:
+docs/ml/reproducibility/step1b-calibration-protocol.md)."""
 
 import numpy as np
 import pandas as pd
@@ -8,8 +8,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.tree import DecisionTreeClassifier
 
-import src.calibration as cal
-from src.calibration import (
+import creditrisk_ml.calibration as cal
+from creditrisk_ml.calibration import (
     Calibrator,
     ModelSpec,
     NestedResult,
@@ -23,8 +23,8 @@ from src.calibration import (
     metric_vector,
     nested_cross_fit,
 )
-from src.models import build_scorecard_model, predict_proba_scorer, repeated_cv_oof
-from src.woe import scorecard_applicant_points, scorecard_points, scorecard_total_points
+from creditrisk_ml.models import build_scorecard_model, predict_proba_scorer, repeated_cv_oof
+from creditrisk_ml.woe import scorecard_applicant_points, scorecard_points, scorecard_total_points
 
 
 def lr_spec():
@@ -294,3 +294,11 @@ class TestScorecardPointsParity:
         fitted, X = self._fitted()
         scores = scorecard_total_points(fitted, X.iloc[:200])
         assert np.array_equal(scores, np.round(scores))
+
+
+def test_segment_calibration_with_no_segment_large_enough_is_empty():
+    y = np.array([0, 1, 0, 1])
+    p = np.array([0.1, 0.6, 0.2, 0.7])
+    index = pd.RangeIndex(4)
+    table = cal.segment_calibration(y, p, {"band": pd.Series(["a", "a", "b", "b"], index=index)}, index)
+    assert table.empty and "flag" in table.columns

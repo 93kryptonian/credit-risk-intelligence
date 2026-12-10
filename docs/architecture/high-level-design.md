@@ -153,7 +153,7 @@ flowchart LR
 
 | Component | Responsibility | Depends on |
 |---|---|---|
-| `ml/creditrisk_ml` | Everything model-related, shared by training and serving. Evolves from today's `ml/src/` | numpy, pandas, scikit-learn, xgboost |
+| `ml/src/creditrisk_ml` | Everything model-related, shared by training and serving: features, contract, bundles, scoring (implemented in Phase 1 Batch 1) | numpy, pandas, scikit-learn, xgboost |
 | Intake | Input contract, validation, completeness, applicants and applications | ML feature contract |
 | Scoring | Load bundles, build features, score, calibrate | ML core, registry |
 | Explanation | Scorecard points, tree contributions, reason codes | ML core |
@@ -174,8 +174,8 @@ testable without a model.
 
 ```
 credit-risk-intelligence/
-├── ml/                     # creditrisk_ml package (from ml/src/), training CLI
-│   ├── creditrisk_ml/
+├── ml/                     # creditrisk_ml package, training CLI `creditrisk-train`
+│   ├── src/creditrisk_ml/
 │   ├── tests/
 │   └── pyproject.toml
 ├── backend/                # FastAPI app, Alembic migrations, tests
@@ -185,10 +185,11 @@ credit-risk-intelligence/
 └── .github/workflows/
 ```
 
-Today `ml/` holds `src/`, `tests/`, `credit_risk_model.py` and the pinned
-requirements. The move to `ml/creditrisk_ml` happens in Phase 1 without
-behaviour change: `ml/credit_risk_model.py` remains as a thin compatibility
-entry point, and the existing tests must pass unchanged in meaning.
+Today `ml/` holds the installable package in a src layout
+(`ml/src/creditrisk_ml`), `tests/` and the pinned requirements. The move
+happened in Phase 1 Batch 1. `ml/credit_risk_model.py` was removed rather
+than kept as a compatibility entry point (ADR-002 implementation note); the
+existing tests pass with only their imports changed.
 
 ## 6. Technology decisions
 

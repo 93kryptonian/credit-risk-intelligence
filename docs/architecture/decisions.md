@@ -7,7 +7,7 @@ entries are not rewritten except to change their status.
 | ID | Decision | Status |
 |---|---|---|
 | ADR-001 | Modular monolith: React + TypeScript + Vite frontend, FastAPI backend, PostgreSQL | Accepted |
-| ADR-002 | Evolve `ml/src/` into an installable `creditrisk_ml` package shared by training and serving | Proposed |
+| ADR-002 | Evolve `ml/src/` into an installable `creditrisk_ml` package shared by training and serving | Accepted |
 | ADR-003 | Models output risk estimates (calibrated PD); a deterministic policy engine produces recommendations | Accepted |
 | ADR-004 | WOE + logistic scorecard is the interpretable champion baseline; XGBoost is the nonlinear challenger; final selection after reproducible evaluation | Accepted |
 | ADR-005 | Versioned model bundle plus a PostgreSQL registry table; MLflow not introduced without a demonstrated requirement | Accepted |
@@ -20,6 +20,8 @@ entries are not rewritten except to change their status.
 | ADR-012 | React + TypeScript + FastAPI replaces the earlier Streamlit reviewer-app direction | Accepted |
 | ADR-013 | Explainability: validated scorecard methodology and reason-code mapping; SHAP for XGBoost where appropriate | Accepted |
 | ADR-014 | LightGBM is an optional, evidence-dependent challenger | Accepted |
+| ADR-015 | Model bundles contain JSON and CSV only (no pickle); the manifest digest is supplied from outside the bundle | Accepted |
+| ADR-016 | Feature contract validated inside `creditrisk_ml` with pandas, not Pandera; unknown fields are rejected | Accepted |
 
 ## ADR-001 Modular monolith
 
@@ -40,6 +42,15 @@ bundle loader from it. `ml/credit_risk_model.py` stays as a compatibility
 entry point. **Consequences.**
 One feature implementation. The move must not change behaviour: the existing
 tests and a pinned-run comparison prove it.
+
+**Implementation note (Phase 1 Batch 1).** Implemented as a src layout,
+`ml/src/creditrisk_ml`, installed with `pip install -e ".[train,dev]"`.
+Two deviations from the text above: `ml/credit_risk_model.py` was removed
+rather than kept, because its only consumer was a test; the training entry
+point is now the `creditrisk-train` console script (`creditrisk_ml.cli`).
+The existing tests pass with only their imports changed; the pinned-run
+comparison is recorded in
+[phase1-batch1-reproduction.md](../ml/reproducibility/phase1-batch1-reproduction.md).
 
 ## ADR-003 PD out, decisions from policy
 
@@ -152,3 +163,44 @@ challenger only if a question remains that XGBoost does not answer (for
 example, native categorical handling or training time after categorical
 features are added). It is adopted only if the same protocol shows a material
 gain. No gain is assumed.
+
+## ADR-015 JSON-only bundles, external trusted digest
+
+**Context.** The Phase 0 design stored the fitted pipeline with joblib.
+Unpickling executes code, so a tampered bundle would run arbitrary code at
+load time, before any check on its content could help. A per-file checksum
+list stored inside the bundle only detects accidental corruption: whoever can
+change a file can also update the list. **Decision.** Bundles contain JSON
+and CSV only. The scorecard is stored as bins, WOE values, integer points and
+coefficients; XGBoost in its native JSON format; calibrators as parameters.
+`load_bundle` requires the SHA-256 of `manifest.json` from the caller, checks
+it in constant time, then checks every file's size and hash, refuses unlisted
+files, unsafe paths and symbolic links, and only then parses. The runtime
+library versions must match the recorded ones. **Consequences.** Loading
+never executes stored code. Serving reimplements scorecard and calibrator
+arithmetic, so a training-serving parity check on the full holdout is part of
+every training run. The trusted digest needs a home outside the bundle: until
+the registry exists it is supplied by whoever deploys; in Batch 2 it is
+written once to `model_versions`. A library upgrade requires a new bundle.
+**Rejected:** joblib or pickle with a checksum (checksum and payload are
+changed together); skops (a dependency for a problem JSON already solves);
+signing (needs key management, not justified before there is a deployment).
+Details: [model-bundle.md](../ml/model-bundle.md).
+
+## ADR-016 Contract validation inside the ML package
+
+**Context.** The Phase 0 data architecture proposed Pandera for input
+schemas. The serving contract has to be identical in training, the bundle and
+the API, and has to be loadable from the bundle without importing training
+code. **Decision.** `FeatureContract` is a plain dataclass serialised into
+the bundle and validated with pandas and NumPy: field presence, dtype,
+nullability, integer range, finiteness. Unknown fields and `TARGET` are
+rejected rather than ignored, so a caller sending a renamed or extra column
+finds out immediately. Values outside the observed training range are
+reported per row, not rejected. Point-in-time checks on the raw history
+tables are a training-time scan in `data.py`. **Consequences.** No new
+dependency; one validation implementation for batch and single requests.
+The API layer (Batch 2) maps the same contract to its request models instead
+of defining a second schema. **Rejected:** Pandera (a dependency whose
+features beyond these checks are not needed now; can be revisited for the
+raw-data quality reports).

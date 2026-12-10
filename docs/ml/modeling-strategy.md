@@ -45,9 +45,9 @@ flowchart TB
     review -->|rejected| retired[Retired with reason]
 ```
 
-Everything up to "Evaluate once on frozen holdout" exists today in
-`ml/credit_risk_model.py` and `ml/src/`. Bundle export, registration and promotion
-are new.
+Everything up to "Evaluate once on frozen holdout", plus bundle export, is
+implemented in `ml/src/creditrisk_ml` (`training.run_training`, CLI
+`creditrisk-train`). Registration and promotion are new (Batch 2).
 
 ## 3. Feature engineering
 
@@ -114,23 +114,29 @@ selections used the same holdout.
 
 ## 6. Model bundle and registry
 
-**Bundle** (one directory or archive per version, immutable):
+**Bundle** (one directory per model version, immutable; implemented in
+Phase 1 Batch 1, format version 1; full specification in
+[model-bundle.md](model-bundle.md)):
 
 | Item | Content |
 |---|---|
-| `model` | Fitted estimator: joblib for the scorecard pipeline, native JSON for XGBoost. One bundle per model version; champion and challenger are separate bundles |
-| `calibrators` | Fitted calibrators and the chosen method |
-| `scorecard_points.csv` | Bin table with points; the published, hand-checkable scorecard |
+| `manifest.json` | Format version, model id and version, size and sha256 of every other file |
+| `model/scorecard.json` or `model/xgboost.json` | Scorecard: bins, WOE, integer points, coefficients. XGBoost: native JSON model. One bundle per model version; champion and challenger are separate bundles |
+| `calibration/calibrator.json` | Chosen method, risk input and fitted parameters |
+| `scorecard_points.csv` | Scorecard only: the published, hand-checkable points table |
 | `feature_contract.json` | See data architecture |
-| `reference.json` | Score and PD quantiles and feature distributions on the holdout, for percentile display and PSI |
-| `metrics.json` | Holdout and CV metrics, calibration flags, capacity metrics |
-| `metadata.json` | Data fingerprint, code commit, split seed, library versions, created time, sha256 of every file |
+| `metadata.json` | Data fingerprint, code commit, split seed, configuration, library versions, created time; metrics by kind (raw discrimination, calibrated and uncalibrated probability quality, calibration flags, capacity metrics); holdout PD quantiles as the monitoring reference |
 
-Joblib and pickle artifacts execute code when loaded. Bundles are loaded only
-from the controlled bundle store, and the loader verifies the sha256 recorded
-in the registry before loading.
+Changes from the Phase 0 plan: no joblib or pickle (ADR-015), and the planned
+`reference.json` and `metrics.json` are sections of `metadata.json`.
+Per-feature reference distributions for PSI are not stored yet; they come
+with monitoring (R2).
 
-**Registry (MVP):** a `model_versions` table holds the bundle URI and hash,
+The loader requires the sha256 of `manifest.json` from outside the bundle,
+verifies every file before parsing anything, and refuses unlisted files,
+unsafe paths and library-version mismatches.
+
+**Registry (MVP, Batch 2):** a `model_versions` table holds the bundle URI and the manifest hash (the trusted digest),
 contract version, metrics summary, role and approval records. MLflow can be
 added later for experiment tracking, keeping the table as the serving source
 of truth ([decisions.md](../architecture/decisions.md)).

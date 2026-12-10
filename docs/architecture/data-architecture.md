@@ -60,6 +60,17 @@ The **feature contract** is a versioned file inside every model bundle:
 | `excluded` | Features never used as model input (`CODE_GENDER`) |
 | `protected_for_reasons` | Attributes never shown in reason codes |
 
+**Implemented in Phase 1 Batch 1** (contract version `1.0.0`,
+[model-bundle.md](../ml/model-bundle.md#2-feature-contract)): `inputs` with
+name, dtype, nullable, source part and observed training minimum and maximum;
+`derived` as a list of names produced by the shared `derive_features`;
+`model_features` in order with dtypes; `excluded`; and `rejected_as_leakage`
+(`TARGET`). Values outside the observed range are scored and reported per
+row, not rejected; a hard allowed range needs domain limits that the dataset
+does not document. Not yet implemented: API aliases and units (Batch 2, with
+the request models) and `protected_for_reasons` (with reason codes, Batch 2).
+Categorical inputs are not model features in `1.0.0`.
+
 Validation order: Pydantic validates the API shape, the contract validates
 ranges and types, then the builder runs. Unknown fields are rejected, not
 ignored. Missing optional inputs become `NaN`, which both models handle
@@ -73,7 +84,7 @@ and can trigger a policy referral.
 | Different feature code in training and serving | One package (`creditrisk_ml`) used by both; serving imports the builder, it does not reimplement it |
 | Different column order or dtypes | Feature contract fixes order and dtypes; the bundle loader verifies them |
 | Library drift changes predictions | Bundle metadata records library versions; loading fails on a mismatch |
-| Silent drift between bundle and code | Parity test: for sample holdout rows, prediction through the serving path equals prediction through the training pipeline exactly (scorecard points) or within 1e-9 (PD) |
+| Silent drift between bundle and code | Parity check in every training run: for all holdout rows, prediction through the serving path equals prediction through the training pipeline exactly (scorecard points) or within 1e-9 (PD) |
 | Partial inputs behave differently from full inputs | Partial-input behaviour is measured separately (AUC, calibration, decision changes by missingness pattern), not assumed from native NaN support |
 
 ## 4. Point-in-time correctness
@@ -86,8 +97,11 @@ metric.
 
 **Controls added in Phase 1:**
 
-- Explicit checks in the offline build (Pandera): history event timestamps
-  relative to application must be ≤ 0. Contractual future dates such as
+- Explicit checks in the offline build (`data.point_in_time_report`, plain
+  pandas; ADR-016): history event timestamps relative to application must be
+  ≤ 0. The rules per table are listed in `data.POINT_IN_TIME_RULES`; the
+  report is written to `point_in_time.json` and the run fails above
+  `max_point_in_time_violation_rate` when one is configured. Contractual future dates such as
   `DAYS_CREDIT_ENDDATE` are allowed and documented as known at application.
   Violations are counted and reported, never silently dropped.
 - `TARGET` is not referenced during aggregation (already true; covered by a
@@ -131,7 +145,7 @@ source CSVs, recorded in the bundle and the feature cache key.
 
 | Check | Where | Action on failure |
 |---|---|---|
-| Schema, types, ranges of source tables | Offline build (Pandera) | Fail the run |
+| Schema, types, ranges of source tables | Offline build (planned; the serving contract is enforced in Batch 1, source tables are not yet) | Fail the run |
 | Grain: one row per applicant after every join | Offline build (existing asserts) | Fail the run |
 | Point-in-time check | Offline build | Report counts; fail above a threshold set in config |
 | Request shape and contract ranges | API | 422 with field-level errors |

@@ -1,7 +1,7 @@
 # Scope and roadmap
 
-Status: Phase 0 output. Phase 0 (audit and architecture) is complete when the
-owner approves it. No later phase has started.
+Status: Phase 0 complete. Phase 1 Batch 1 is implemented and awaiting the
+owner's review (see its status below). Later batches have not started.
 
 Each phase is made of substantial batches. Each batch has an objective,
 scope, non-scope, acceptance criteria, targeted tests and one completion
@@ -50,6 +50,41 @@ retuning.
    score and report completeness (test).
 6. Reason codes never include excluded or protected attributes (test).
 7. Point-in-time checks run on the real data, and the counts are recorded.
+
+**Status (2026-12-11): implemented and verified locally; awaiting owner
+review, not committed.** Details: [model-bundle.md](../ml/model-bundle.md),
+[phase1-batch1-reproduction.md](../ml/reproducibility/phase1-batch1-reproduction.md).
+
+| Criterion | Result |
+|---|---|
+| 1 Existing tests unchanged except imports | Met: the 93 original tests pass; in their files only imports and module docstrings changed. Two new tests were appended (empty-segment cases of a defect fixed in this batch) |
+| 2 Run of record reproduced | Met: holdout AUC 0.749018 / 0.779890, calibrated ECE 0.003701 / 0.002729; bit-identical to the original run output except the documented integer-score AUC fix |
+| 3 Serving parity on ≥ 1,000 holdout rows | Met: all 61,503 holdout rows, maximum PD difference 0.0, scorecard points identical, feature matrix identical |
+| 4 Loader refuses modified file and library mismatch | Met (tests), plus missing, unlisted, symlinked and unsafe-path files, wrong manifest digest, unsupported format version |
+| 5 Builder non-mutating; partial inputs score with completeness | Met (tests) |
+| 6 Reason codes exclude protected attributes | **Deferred to Batch 2** with explanations (see deviations) |
+| 7 Point-in-time checks on real data, counts recorded | Met: 0 event timestamps after application in every history table |
+
+Deviations from the scope above, for the owner's review:
+
+- **Explanations deferred.** `ScoringService` explanations (points breakdown,
+  reason codes, challenger SHAP) are deferred to Batch 2. Batch 1 delivers
+  `PDScorer`, which returns a calibrated PD only. The batch brief limited it
+  to a PD scoring contract with no decisions. Reason codes need the
+  validated mapping and the protected-attribute list, which belong with the
+  API's explanation endpoint.
+- **`ml/credit_risk_model.py` removed** rather than kept. Its only consumer
+  was a test. The entry point is `creditrisk-train`. Location:
+  `ml/src/creditrisk_ml` (src layout) rather than `ml/creditrisk_ml`.
+- **Pandera not adopted** (ADR-016). The serving contract and point-in-time
+  scan are plain pandas. Source-table schema validation is still open.
+- **joblib replaced by JSON-only bundles** (ADR-015).
+- **mypy not added to CI.** Type annotations exist on the new modules, but
+  mypy is not in the pinned dev environment. Adding it is a dependency
+  decision for the owner.
+- **CI not verified.** The workflow is updated to install the package, run
+  ruff on `src/` and `tests/`, and run pytest with coverage. It runs only
+  after a push.
 
 ### Batch 2: Decision engine and backend foundation
 

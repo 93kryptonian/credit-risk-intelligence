@@ -1,8 +1,8 @@
 # Evaluation strategy
 
 Status: Phase 0 design. Most offline metrics below are already computed by
-the existing pipeline (`ml/src/evaluation.py`, `ml/src/calibration.py`). The rest are
-marked as new.
+the existing pipeline (`ml/src/creditrisk_ml/evaluation.py`,
+`ml/src/creditrisk_ml/calibration.py`). The rest are marked as new.
 
 ## 1. Principles
 
@@ -65,7 +65,10 @@ capacity as a share of applications (illustrative default 15%).
 | Approved-book default rate | Default rate among applications not referred or declined |
 
 Reported at the policy's capacity and over a sweep (5–30%). Existing:
-`capacity_analysis`, `business_impact_simulation`. Gain curve and KS are new.
+`capacity_analysis`, `business_impact_simulation`. Since Phase 1 Batch 1 the
+sweep is computed on the holdout for both models (previously XGBoost only)
+and stored in each bundle's metadata as `ranking_at_review_capacity`. Gain
+curve and KS are new.
 
 ### Stability and segments
 

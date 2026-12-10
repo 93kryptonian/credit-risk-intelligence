@@ -1,5 +1,10 @@
 """Business feature engineering, population segmentation, and model-input
-prep for the joined applicant-level frame produced by ``src.data``."""
+prep for the joined applicant-level frame produced by ``creditrisk_ml.data``.
+
+Training and serving derive features with the same functions:
+:func:`creditrisk_ml.data.fix_days_employed`, :func:`build_business_features`
+and :func:`creditrisk_ml.data.downcast_frame`. Serving reaches them through
+:func:`derive_features`."""
 
 from __future__ import annotations
 
@@ -9,12 +14,61 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
-from src.data import safe_divide
+from creditrisk_ml.data import downcast_frame, fix_days_employed, safe_divide
 
 LOGGER = logging.getLogger("credit_risk")
 
 #: Features excluded from every model run.
 EXCLUDED_FEATURES = ("CODE_GENDER",)
+
+#: Columns that are outcomes, not inputs. They must never reach a model or the
+#: scoring contract.
+TARGET_COLUMNS = ("TARGET",)
+
+#: Applicant identifier; carried for joins, never a model input.
+ID_COLUMN = "SK_ID_CURR"
+
+#: Every column created from the inputs by ``fix_days_employed`` and
+#: :func:`build_business_features`. Serving receives the inputs and recomputes
+#: these; a test keeps this list equal to what the functions produce.
+DERIVED_FEATURES: Tuple[str, ...] = (
+    "DAYS_EMPLOYED_ANOM",
+    "DTI",
+    "LTI",
+    "CREDIT_TERM",
+    "GOODS_CREDIT_RATIO",
+    "TOTAL_DEBT_SERVICE_RATIO",
+    "INCOME_PER_CAPITA",
+    "INCOME_PER_ADULT",
+    "CHILDREN_RATIO",
+    "AGE_YEARS",
+    "EMPLOYED_YEARS",
+    "EMPLOYED_RATIO",
+    "REGISTRATION_YEARS",
+    "ID_PUBLISH_YEARS",
+    "PHONE_CHANGE_YEARS",
+    "AGE_AT_FIRST_JOB",
+    "EXT_SOURCE_MEAN",
+    "EXT_SOURCE_MIN",
+    "EXT_SOURCE_MAX",
+    "EXT_SOURCE_STD",
+    "EXT_SOURCE_COUNT",
+    "DOCUMENT_COUNT",
+    "CONTACT_COUNT",
+    "ADDRESS_MISMATCH_SCORE",
+    "HAS_BUREAU",
+    "HAS_BUREAU_BALANCE",
+    "HAS_PREV_APP",
+    "HAS_INSTALMENTS",
+    "HAS_CREDIT_CARD",
+    "HAS_POS_CASH",
+    "HISTORY_SOURCE_COUNT",
+    "IS_THIN_FILE",
+)
+
+#: Prefixes of the credit-history snapshot columns (aggregates of the history
+#: tables); every other input comes from the application record.
+HISTORY_PREFIXES = ("BURO_", "BB_", "PREV_", "INS_", "CC_", "POS_")
 
 #: Feature name -> plain-language description, used in reason codes and
 #: notebook labels.
@@ -63,8 +117,10 @@ FEATURE_GLOSSARY: Dict[str, str] = {
 def build_business_features(frame: pd.DataFrame) -> pd.DataFrame:
     """Derive ratio/rate features from the joined application frame:
     affordability, capacity, stability, external assessment, and
-    data-availability (HAS_*) flags."""
-    out = frame
+    data-availability (HAS_*) flags.
+
+    Returns a new frame; ``frame`` is left unchanged."""
+    out = frame.copy()
 
     # === Affordability ================================= #
     out["DTI"] = safe_divide(out["AMT_ANNUITY"], out["AMT_INCOME_TOTAL"])
@@ -161,6 +217,20 @@ def build_business_features(frame: pd.DataFrame) -> pd.DataFrame:
         out["IS_THIN_FILE"] = (out["HISTORY_SOURCE_COUNT"] == 0).astype(np.int8)
 
     return out
+
+
+def derive_features(inputs: pd.DataFrame) -> pd.DataFrame:
+    """Serving-side derivation: raw application attributes plus the
+    credit-history snapshot in, engineered frame out.
+
+    Applies the training transformations in the training order: the
+    ``DAYS_EMPLOYED`` sentinel fix, :func:`build_business_features`, then the
+    dtype downcast. ``inputs`` must hold *raw* ``DAYS_EMPLOYED`` values (the
+    sentinel fix is not idempotent). The input is left unchanged.
+    """
+    frame = fix_days_employed(inputs)
+    frame = build_business_features(frame)
+    return downcast_frame(frame)
 
 
 def build_segments(frame: pd.DataFrame) -> Dict[str, pd.Series]:

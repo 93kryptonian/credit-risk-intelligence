@@ -20,7 +20,7 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
-from src.data import safe_divide
+from creditrisk_ml.data import safe_divide
 
 LOGGER = logging.getLogger("credit_risk")
 

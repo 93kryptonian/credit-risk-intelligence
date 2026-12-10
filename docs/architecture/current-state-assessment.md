@@ -102,6 +102,30 @@ Ordered by impact on the platform work.
 13. **Generic package name.** The ML package is named `src`; renaming it is
     part of ADR-002.
 
+**Status after Phase 1 Batch 1.** The list above is the audit as written.
+Changes since:
+
+| Item | Status |
+|---|---|
+| 1 No inference artifact | Resolved: versioned JSON-only bundles with a verified loader ([model-bundle.md](../ml/model-bundle.md)) |
+| 2 Not an installable package | Resolved: `ml/src/creditrisk_ml`, dependencies split into core, `train` and `dev` extras |
+| 3 Feature function mutates its input | Resolved (test) |
+| 4 Feature cache key | Resolved: a sidecar key with data fingerprint, feature-definitions version, package version, sample and seed; a mismatching cache is rebuilt |
+| 5 Point-in-time guards implicit | Resolved for what the data allows: explicit per-table scan, counts recorded in `point_in_time.json`, optional failure threshold. Out-of-time validation is still impossible |
+| 6 PSI in-sample vs holdout | Partly: bundles store holdout PD quantiles as the monitoring reference. The train-vs-holdout PSI line in the training log is kept as a diagnostic so the methodology output is unchanged |
+| 7 `except BaseException` | Resolved (`except Exception`) |
+| 8 Global warning suppression | Resolved at import time (filters only inside the CLI); `pytest.ini`: see the testing strategy |
+| 9 Categorical features unused | Open (R2) |
+| 10 Plain-text logging | Open (Batch 2, with the API) |
+| 11 CI | Partly: coverage report added; type checking and dependency audit open |
+| 12 Scorecard segment calibration | Open (model quality, not code) |
+| 13 Generic package name | Resolved |
+
+New, found during Batch 1: `--keep-gender` has no effect, because
+`CODE_GENDER` is a string column and model inputs are numeric only. The flag
+is kept for compatibility and documented; fixing it belongs with categorical
+features.
+
 ## 4. Constraints inherited from the data
 
 - Outcomes exist only for historically approved loans: no reject inference.

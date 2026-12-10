@@ -8,23 +8,37 @@ the DAYS_EMPLOYED sentinel fix and business features.
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import logging
 import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
+from creditrisk_ml.config import PipelineConfig
+from creditrisk_ml.exceptions import DataQualityError
+
 LOGGER = logging.getLogger("credit_risk")
 
-RANDOM_STATE = 42
+#: Competition files the pipeline reads. Their content hashes form the data
+#: fingerprint recorded in the feature-cache key and in every model bundle.
+SOURCE_FILES = (
+    "application_train.csv",
+    "bureau.csv",
+    "bureau_balance.csv",
+    "previous_application.csv",
+    "installments_payments.csv",
+    "credit_card_balance.csv",
+    "POS_CASH_balance.csv",
+)
 
-#: Seed of the train / frozen-holdout split. Fixed on 2026-10-17 *before* any
-#: result under this split was inspected, and kept separate from RANDOM_STATE
-#: (models, CV, subsampling). Do not change it because the metrics look worse.
-DEFAULT_SPLIT_SEED = 20261017
+#: Version of the feature definitions (aggregations and derived features).
+#: Bump on any change that alters feature values; it is part of the cache key
+#: and of the feature contract.
+FEATURE_DEFINITIONS_VERSION = "1.0.0"
 
 #: DAYS_EMPLOYED sentinel value for "not employed" (365243 days).
 DAYS_EMPLOYED_SENTINEL = 365243
@@ -34,36 +48,6 @@ DAYS_EMPLOYED_SENTINEL = 365243
 DELINQUENT_STATUSES = ("1", "2", "3", "4", "5")
 
 _JOIN_KEY_COLUMNS = {"SK_ID_CURR", "SK_ID_BUREAU"}
-
-
-@dataclass
-class PipelineConfig:
-    """Runtime configuration for a full pipeline run."""
-
-    data_dir: Path
-    output_dir: Path = Path("artifacts")
-    sample: Optional[int] = None
-    test_size: float = 0.20
-    cv_splits: int = 5
-    cv_repeats: int = 2
-    n_woe_bins: int = 8
-    min_bin_fraction: float = 0.05
-    keep_gender: bool = False
-    use_cache: bool = False
-    random_state: int = RANDOM_STATE
-    split_seed: int = DEFAULT_SPLIT_SEED
-
-    def __post_init__(self) -> None:
-        self.data_dir = Path(self.data_dir)
-        self.output_dir = Path(self.output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-
-    @property
-    def cache_path(self) -> Path:
-        """Path of the cached engineered feature matrix (parquet)."""
-        tag = f"sample{self.sample}" if self.sample else "full"
-        return self.output_dir / f"features_{tag}.parquet"
-
 
 
 # I/O helpers
@@ -132,6 +116,98 @@ def safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     with np.errstate(divide="ignore", invalid="ignore"):
         result = numerator.astype(np.float64) / denominator.astype(np.float64)
     return result.replace([np.inf, -np.inf], np.nan).astype(np.float32)
+
+
+
+# Data fingerprint and point-in-time checks
+
+
+
+def file_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
+    """SHA-256 of a file's content, streamed."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def data_fingerprint(data_dir: Path, files: Sequence[str] = SOURCE_FILES) -> Dict[str, object]:
+    """Name, size and SHA-256 of every source file, plus one combined digest."""
+    data_dir = Path(data_dir)
+    entries = []
+    for name in files:
+        path = data_dir / name
+        if not path.exists():
+            raise FileNotFoundError(f"Expected competition file not found: {path}")
+        entries.append({"file": name, "bytes": path.stat().st_size, "sha256": file_sha256(path)})
+    combined = hashlib.sha256(
+        json.dumps(entries, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return {"files": entries, "sha256": combined}
+
+
+#: Relative-time columns checked in the raw history tables. ``event`` columns
+#: record something that has happened and must be <= 0 (on or before the
+#: application date). ``contractual`` columns are scheduled dates known at
+#: application, may be positive, and are only reported.
+POINT_IN_TIME_RULES: Dict[str, Dict[str, str]] = {
+    "bureau.csv": {"DAYS_CREDIT": "event", "DAYS_CREDIT_ENDDATE": "contractual"},
+    "bureau_balance.csv": {"MONTHS_BALANCE": "event"},
+    "previous_application.csv": {"DAYS_DECISION": "event"},
+    "installments_payments.csv": {
+        "DAYS_ENTRY_PAYMENT": "event",
+        "DAYS_INSTALMENT": "contractual",
+    },
+    "credit_card_balance.csv": {"MONTHS_BALANCE": "event"},
+    "POS_CASH_balance.csv": {"MONTHS_BALANCE": "event"},
+}
+
+
+def point_in_time_report(
+    data_dir: Path,
+    rules: Optional[Dict[str, Dict[str, str]]] = None,
+    max_violation_rate: Optional[float] = None,
+    chunksize: int = 2_000_000,
+) -> Dict[str, object]:
+    """Count history rows whose relative time is after the application date.
+
+    Every row of every listed table is scanned. Violations are counted and
+    reported, never dropped. If ``max_violation_rate`` is given and any
+    ``event`` column exceeds it, :class:`DataQualityError` is raised.
+    """
+    rules = rules or POINT_IN_TIME_RULES
+    data_dir = Path(data_dir)
+    report: Dict[str, object] = {"rules": rules, "tables": {}}
+    worst = 0.0
+    for table, columns in rules.items():
+        path = data_dir / table
+        if not path.exists():
+            raise FileNotFoundError(f"Expected competition file not found: {path}")
+        counts = {c: {"rule": kind, "rows": 0, "non_null": 0, "after_application": 0}
+                  for c, kind in columns.items()}
+        for chunk in pd.read_csv(path, usecols=list(columns), chunksize=chunksize):
+            for column in columns:
+                values = chunk[column]
+                counts[column]["rows"] += int(len(values))
+                counts[column]["non_null"] += int(values.notna().sum())
+                counts[column]["after_application"] += int((values > 0).sum())
+        for column, entry in counts.items():
+            rate = entry["after_application"] / entry["non_null"] if entry["non_null"] else 0.0
+            entry["after_application_rate"] = rate
+            if entry["rule"] == "event":
+                worst = max(worst, rate)
+        report["tables"][table] = counts
+        LOGGER.info("point-in-time %-28s %s", table, {
+            c: (e["after_application"], e["rule"]) for c, e in counts.items()
+        })
+    report["max_event_violation_rate"] = worst
+    report["threshold"] = max_violation_rate
+    if max_violation_rate is not None and worst > max_violation_rate:
+        raise DataQualityError(
+            f"point-in-time violation rate {worst:.6f} exceeds the configured {max_violation_rate}"
+        )
+    return report
 
 
 
@@ -513,7 +589,9 @@ def fix_days_employed(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def build_feature_matrix(config: PipelineConfig) -> pd.DataFrame:
+def build_feature_matrix(
+    config: PipelineConfig, fingerprint: Optional[Dict[str, object]] = None
+) -> pd.DataFrame:
     """Load, aggregate, join and engineer the full applicant-level feature
     matrix.
 
@@ -521,12 +599,28 @@ def build_feature_matrix(config: PipelineConfig) -> pd.DataFrame:
     Every join asserts SK_ID_CURR stayed unique and the row count unchanged.
     """
     # Imported here, not at module scope, to avoid a circular import with
-    # src.features (which imports safe_divide from this module).
-    from src.features import build_business_features
+    # creditrisk_ml.features (which imports helpers from this module).
+    from creditrisk_ml import __version__
+    from creditrisk_ml.features import build_business_features
 
+    fingerprint = fingerprint or data_fingerprint(config.data_dir)
+    cache_key = {
+        "data_sha256": fingerprint["sha256"],
+        "feature_definitions_version": FEATURE_DEFINITIONS_VERSION,
+        "package_version": __version__,
+        "sample": config.sample,
+        "random_state": config.random_state,
+    }
+    key_path = cache_key_path(config.cache_path)
     if config.use_cache and config.cache_path.exists():
-        LOGGER.info("loading cached feature matrix from %s", config.cache_path)
-        return pd.read_parquet(config.cache_path)
+        stored = json.loads(key_path.read_text()) if key_path.exists() else None
+        if stored == cache_key:
+            LOGGER.info("loading cached feature matrix from %s", config.cache_path)
+            return pd.read_parquet(config.cache_path)
+        LOGGER.warning(
+            "feature cache %s ignored: its key does not match the current data and code",
+            config.cache_path,
+        )
 
     started = time.time()
     application = read_table(config.data_dir / "application_train.csv")
@@ -581,8 +675,15 @@ def build_feature_matrix(config: PipelineConfig) -> pd.DataFrame:
         frame.memory_usage(deep=True).sum() / 1e6,
     )
     try:
+        config.cache_path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(config.cache_path, index=False)
+        key_path.write_text(json.dumps(cache_key, indent=2, sort_keys=True) + "\n")
         LOGGER.info("cached feature matrix -> %s", config.cache_path)
     except Exception as exc:  # pragma: no cover - parquet engine optional
         LOGGER.warning("could not cache feature matrix (%s)", exc)
     return frame
+
+
+def cache_key_path(cache_path: Path) -> Path:
+    """Sidecar file holding the key a cached feature matrix was built with."""
+    return Path(cache_path).with_suffix(".key.json")

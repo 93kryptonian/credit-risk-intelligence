@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 
-from src.data import RANDOM_STATE
+from creditrisk_ml.config import RANDOM_STATE
 
 
 
@@ -109,7 +109,9 @@ def segment_performance(
                 }
             )
 
-    return pd.DataFrame(rows).sort_values(
+    columns = ["segment", "group", "n", "default_rate", "auc", "auc_vs_overall"]
+    # No group may reach ``min_size`` on a small sample; return an empty table, not an error.
+    return pd.DataFrame(rows, columns=columns).sort_values(
         ["segment", "auc"], ascending=[True, False], ignore_index=True
     )
 

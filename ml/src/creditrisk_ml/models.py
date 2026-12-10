@@ -16,10 +16,10 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import RepeatedStratifiedKFold
 from sklearn.pipeline import Pipeline
 import xgboost as xgb
-from src.data import RANDOM_STATE
-from src.evaluation import bootstrap_auc_ci, population_stability_index
-from src.features import FEATURE_GLOSSARY
-from src.woe import IVSelector, WOETransformer
+from creditrisk_ml.config import RANDOM_STATE
+from creditrisk_ml.evaluation import bootstrap_auc_ci, population_stability_index
+from creditrisk_ml.features import FEATURE_GLOSSARY
+from creditrisk_ml.woe import IVSelector, WOETransformer
 
 LOGGER = logging.getLogger("credit_risk")
 

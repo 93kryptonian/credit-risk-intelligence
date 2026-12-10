@@ -15,6 +15,7 @@ lending system.
 | Part | Status |
 |---|---|
 | Offline modelling pipeline (`ml/`) | Implemented and tested |
+| ML library: installable package, feature contract, verified model bundles, PD scoring (Phase 1 Batch 1) | Implemented and tested; awaiting owner review. See [model bundle and scoring contract](docs/ml/model-bundle.md) |
 | Platform design (`docs/`) | Written (Phase 0) |
 | Backend API, decision engine, database, frontend | **Not implemented**. See the [roadmap](docs/product/scope-and-roadmap.md) |
 
@@ -65,19 +66,25 @@ outcomes.
 ```
 .
 ├── ml/                          # offline modelling pipeline
-│   ├── credit_risk_model.py     # CLI entry point and orchestrator
-│   ├── src/
-│   │   ├── data.py              # chunked I/O, history aggregation, grain checks
-│   │   ├── features.py          # business features, segments, model inputs
+│   ├── src/creditrisk_ml/       # installable package `creditrisk-ml`
+│   │   ├── config.py            # seeds, IV selection, PipelineConfig
+│   │   ├── data.py              # chunked I/O, history aggregation, grain checks,
+│   │   │                        # data fingerprint, point-in-time scan, feature cache
+│   │   ├── features.py          # business features, segments, shared derivation
 │   │   ├── woe.py               # WOE binning, IV selection, points scorecard
 │   │   ├── models.py            # model builders, repeated CV, contributions, SHAP
 │   │   ├── calibration.py       # nested cross-fitted calibration, holdout metrics
-│   │   └── evaluation.py        # stability, segment, capacity and scenario analysis
+│   │   ├── evaluation.py        # stability, segment, capacity and scenario analysis
+│   │   ├── contract.py          # feature contract: inputs, order, dtypes, validation
+│   │   ├── bundle.py            # model bundle export and verified loading
+│   │   ├── inference.py         # PDScorer: calibrated PD, batch and single
+│   │   ├── training.py          # training workflow (run_training)
+│   │   └── cli.py               # `creditrisk-train`
 │   ├── tests/                   # pytest suite on synthetic data
 │   ├── requirements*.txt        # exact pins (Python 3.11) and the recorded lockfile
 │   └── pyproject.toml, pytest.ini
 ├── docs/                        # architecture, product, ML, API, database, engineering
-└── .github/workflows/tests.yml  # CI: ruff and pytest
+└── .github/workflows/tests.yml  # CI: install package, ruff, pytest with coverage
 ```
 
 Design documents:
@@ -91,6 +98,7 @@ Design documents:
 [deployment and monitoring](docs/architecture/deployment-architecture.md) ·
 [decision log](docs/architecture/decisions.md) ·
 [modelling strategy](docs/ml/modeling-strategy.md) ·
+[model bundle and scoring](docs/ml/model-bundle.md) ·
 [evaluation](docs/ml/evaluation-strategy.md) ·
 [API contracts](docs/api/api-contracts.md) ·
 [database](docs/database/database-design.md) ·
@@ -105,8 +113,13 @@ Requires Python 3.11.
 git clone https://github.com/93kryptonian/credit-risk-intelligence.git
 cd credit-risk-intelligence/ml
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
+pip install -e ".[train,dev]"
 ```
+
+The core package (scoring only) needs numpy, pandas, scikit-learn, scipy and
+xgboost. The `train` extra adds SHAP, pyarrow and matplotlib; `dev` adds
+pytest and ruff. All versions are pinned exactly, because bundles refuse to
+load under different numpy, pandas or xgboost versions.
 
 ### Tests and lint
 
@@ -114,7 +127,7 @@ The tests use synthetic data and do not need the Kaggle files.
 
 ```bash
 pytest
-ruff check src/ tests/ credit_risk_model.py
+ruff check src/ tests/
 ```
 
 ### Data
@@ -129,15 +142,34 @@ accept the competition rules, and unzip the CSVs into
 Run these from `ml/`:
 
 ```bash
-python credit_risk_model.py --sample 30000          # fast run on a sample
-python credit_risk_model.py --output-dir artifacts  # full run
-python credit_risk_model.py --use-cache             # reuse the cached feature matrix
-python credit_risk_model.py --help
+creditrisk-train --sample 30000                     # fast run on a sample
+creditrisk-train --output-dir artifacts             # full run
+creditrisk-train --use-cache                        # reuse the feature cache if its key matches
+creditrisk-train --help
 ```
 
-A run writes `results.json`, plus scorecard points, feature importance,
-segment performance, calibration and scenario files, to `--output-dir`.
+A run writes `results.json`, scorecard points, feature importance, segment
+performance, calibration and scenario files, `point_in_time.json`, two model
+bundles under `bundles/<model_id>/<version>/`, their manifest digests in
+`bundle_digests.json`, and a training-serving parity check on the whole
+holdout in `serving_parity.json`. It exits with status 2 if parity fails.
 Generated artifacts are git-ignored.
+
+### Scoring
+
+```python
+from creditrisk_ml import load_bundle, PDScorer
+
+bundle = load_bundle("artifacts/bundles/scorecard-calibrated/1.0.0",
+                     expected_manifest_sha256="<digest from a trusted source>")
+results = PDScorer(bundle).score(applications)   # pandas DataFrame, one row per application
+results[0].pd, results[0].out_of_range_features
+```
+
+The loader checks the manifest against the digest you supply, then every
+file, before parsing anything. The scorer returns a calibrated PD with model
+and contract versions. It makes no decision: bands and approve, refer or
+decline belong to the decision policy, which is not implemented yet.
 
 ## Design choices
 
@@ -154,8 +186,10 @@ Generated artifacts are git-ignored.
 - **Class weighting instead of oversampling or SMOTE.** It avoids
   duplicated rows across CV folds and synthetic applicants that could not
   exist. The resulting probability shift is corrected by calibration.
-- **Gender is excluded, and the cost is measured.** `--keep-gender` exists
-  only to quantify that cost.
+- **Gender is excluded.** `--keep-gender` was meant to quantify the cost of
+  the exclusion, but it currently has no effect: `CODE_GENDER` is a text
+  column and model inputs are numeric only. Fixing it belongs with the
+  categorical-feature work.
 - **Reason codes come from scorecard points.** They are deterministic and
   can be checked by hand.
 
@@ -170,7 +204,7 @@ Generated artifacts are git-ignored.
 4. **Categorical features are unused.** Model inputs are numeric only.
 5. **Scenario figures are illustrative.** Monetary outputs in neutral
    currency units come from labelled assumptions in `BusinessAssumptions`
-   (`ml/src/evaluation.py`). They are not measured results.
+   (`ml/src/creditrisk_ml/evaluation.py`). They are not measured results.
 
 ## License
 

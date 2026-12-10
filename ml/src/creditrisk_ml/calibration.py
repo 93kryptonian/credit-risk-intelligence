@@ -1,6 +1,6 @@
 """Calibration of model scores into probabilities of default (PD).
 
-Protocol: ``docs/reproducibility/step1b-calibration-protocol.md``.
+Protocol: ``docs/ml/reproducibility/step1b-calibration-protocol.md``.
 
 * Stage A -- choose Platt vs isotonic per model with nested cross-fitting on the
   training rows only (:func:`nested_cross_fit`, :func:`choose_method`).
@@ -28,7 +28,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 
-from src.data import RANDOM_STATE
+from creditrisk_ml.config import RANDOM_STATE
 
 LOGGER = logging.getLogger("credit_risk")
 
@@ -339,7 +339,10 @@ def segment_calibration(
                     "flag": bool(low[0] > 0 or high[0] < 0),
                 }
             )
-    return pd.DataFrame(rows).sort_values(["segment", "group"], ignore_index=True)
+    columns = ["segment", "group", "n", "mean_pred", "observed", "gap_obs_minus_pred",
+               "gap_ci_low", "gap_ci_high", "flag"]
+    # No segment may reach ``min_size`` on a small sample; return an empty table, not an error.
+    return pd.DataFrame(rows, columns=columns).sort_values(["segment", "group"], ignore_index=True)
 
 
 # --------------------------------------------------------------------------- #

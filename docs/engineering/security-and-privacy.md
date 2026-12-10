@@ -49,7 +49,7 @@ rules before any publication.
 |---|---|
 | Input validation | Pydantic models with `extra="forbid"`; contract ranges; request size limits; CSV row, column and size limits; CSV formula-injection neutralisation in exports |
 | Injection | SQLAlchemy parameterised queries only; no string-built SQL |
-| Deserialisation | Model bundles are joblib/pickle and can execute code on load. Loaded only from the controlled bundle store, after sha256 verification against the registry. Never accepted via upload |
+| Deserialisation | Model bundles contain JSON and CSV only; nothing is unpickled on load (ADR-015). The loader verifies the manifest against a trusted SHA-256 supplied from outside the bundle (the registry, from Batch 2), then every file, before parsing. Bundles are loaded only from the controlled bundle store and never accepted via upload |
 | Transport | TLS in cloud deployment; HSTS; secure cookie flags if cookies are used |
 | Headers | CSP, `X-Content-Type-Options`, `Referrer-Policy`, `frame-ancestors 'none'` |
 | CORS | Allow-list of the SPA origin only |
