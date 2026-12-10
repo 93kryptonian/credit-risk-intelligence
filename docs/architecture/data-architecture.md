@@ -1,0 +1,154 @@
+# Data architecture
+
+Status: Phase 0 design. Covers how data moves from the source dataset to
+features, predictions and decisions, and how correctness is protected.
+
+## 1. Data zones
+
+The Kaggle tables are **analytical source data**. They are not copied into the
+operational database.
+
+| Zone | Contents | Store | Lifetime |
+|---|---|---|---|
+| Z1 Source (offline) | Seven competition CSVs, as downloaded | User's local disk, outside the repository | User-managed; never committed or shipped |
+| Z2 Engineered features (offline) | Applicant-grain feature matrix, fingerprinted | Parquet cache in the run's output directory | Regenerable; keyed by data hash and code version |
+| Z3 Model artifacts | Model bundles: models, calibrators, bin tables, feature contract, reference distributions, metadata | Bundle store (filesystem volume) | Immutable per version |
+| Z4 Operational | Applicants, applications, history snapshots, feature vectors, predictions, assessments, decisions, reviews, audit events | PostgreSQL | Retention policy per table ([security-and-privacy.md](../engineering/security-and-privacy.md)) |
+| Z5 Analytical views | Portfolio and monitoring aggregates | PostgreSQL views and snapshot tables | Recomputable from Z4 |
+
+```mermaid
+flowchart LR
+    Z1[(Z1 source CSVs)] -->|aggregate_* + grain asserts| Z2[(Z2 feature matrix)]
+    Z2 -->|train, CV, calibrate| Z3[(Z3 model bundle)]
+    intake[Application + history snapshot] -->|validate| Z4a[(Z4 application)]
+    Z4a -->|feature builder - same code as training| Z4b[(Z4 feature vector)]
+    Z3 --> score[Score + calibrate]
+    Z4b --> score --> Z4c[(Z4 prediction, assessment)]
+    Z4c --> policy[Decision engine] --> Z4d[(Z4 decision, review)]
+    Z4c --> Z5[(Z5 portfolio, monitoring)]
+    Z4d --> Z5
+```
+
+## 2. Serving input contract
+
+The trained models consume 218 numeric features. About half come from the
+application record and half from aggregated history tables. Serving does not
+receive raw history tables. It receives two parts:
+
+1. **Application attributes**: the applicant-declared fields from
+   `application_train` that the models use (amounts, income, employment,
+   family, housing, document flags, region ratings, external scores).
+2. **Credit-history snapshot**: the per-applicant aggregates produced by
+   today's `aggregate_*` functions (`BURO_*`, `BB_*`, `PREV_*`, `INS_*`,
+   `CC_*`, `POS_*`), with an `as_of` timestamp and a source label. In a real
+   deployment a bureau and internal-history service would supply this. Here it
+   comes from the offline pipeline for imported rows, or is hand-written for
+   synthetic applicants.
+
+Business features (`DTI`, `LTI`, `EXT_SOURCE_MEAN`, `HISTORY_SOURCE_COUNT`, …)
+are derived from these two parts by **the same function used in training**,
+`build_business_features`, after it is made non-mutating.
+
+The **feature contract** is a versioned file inside every model bundle:
+
+| Field | Purpose |
+|---|---|
+| `contract_version` | Semantic version, bumped on any change to names, types, units or derivations |
+| `inputs` | Each raw input: name, API alias, type, unit, allowed range, nullable, source part (application or history) |
+| `derived` | Each derived feature and the function that produces it |
+| `model_features` | Ordered feature list each model expects |
+| `excluded` | Features never used as model input (`CODE_GENDER`) |
+| `protected_for_reasons` | Attributes never shown in reason codes |
+
+Validation order: Pydantic validates the API shape, the contract validates
+ranges and types, then the builder runs. Unknown fields are rejected, not
+ignored. Missing optional inputs become `NaN`, which both models handle
+natively. The share of missing inputs is recorded as **data completeness**
+and can trigger a policy referral.
+
+## 3. Training-serving consistency
+
+| Risk | Control |
+|---|---|
+| Different feature code in training and serving | One package (`creditrisk_ml`) used by both; serving imports the builder, it does not reimplement it |
+| Different column order or dtypes | Feature contract fixes order and dtypes; the bundle loader verifies them |
+| Library drift changes predictions | Bundle metadata records library versions; loading fails on a mismatch |
+| Silent drift between bundle and code | Parity test: for sample holdout rows, prediction through the serving path equals prediction through the training pipeline exactly (scorecard points) or within 1e-9 (PD) |
+| Partial inputs behave differently from full inputs | Partial-input behaviour is measured separately (AUC, calibration, decision changes by missingness pattern), not assumed from native NaN support |
+
+## 4. Point-in-time correctness
+
+**What the dataset allows.** Every history table expresses time relative to
+the application date (`DAYS_*`, `MONTHS_BALANCE`), and the snapshot represents
+information available at application. There are no absolute dates, so
+out-of-time validation is not possible. This is stated beside every reported
+metric.
+
+**Controls added in Phase 1:**
+
+- Explicit checks in the offline build (Pandera): history event timestamps
+  relative to application must be ≤ 0. Contractual future dates such as
+  `DAYS_CREDIT_ENDDATE` are allowed and documented as known at application.
+  Violations are counted and reported, never silently dropped.
+- `TARGET` is not referenced during aggregation (already true; covered by a
+  test).
+- Operational records carry `submitted_at` on the application and `as_of` on
+  the history snapshot. Scoring refuses a snapshot whose `as_of` is later than
+  the application's `submitted_at`.
+
+## 5. Target leakage controls
+
+Existing and kept:
+
+- Fold-local IV feature selection inside the CV pipeline, with a
+  noise-label regression test.
+- Calibrators fitted only on out-of-fold training predictions; the frozen
+  holdout is read once, after the last fit (tripwire test).
+- A high IV triggers provenance review, not automatic removal.
+
+Added:
+
+- The input contract excludes any post-application field. Outcome fields
+  (`TARGET`, recorded outcomes) live in a separate table that scoring code
+  cannot read.
+
+## 6. Lineage
+
+Every prediction can be traced to its inputs and the code that produced it:
+
+```
+prediction ─→ feature_vector (contract_version, feature_hash, values)
+          ─→ application + history snapshot (as submitted)
+          ─→ model_version ─→ bundle (sha256)
+                           ─→ training run (data fingerprint, code commit, split seed, library lock)
+decision  ─→ prediction(s) + policy_version (definition sha256) + rule trace
+```
+
+The data fingerprint is a hash of file names, sizes and content hashes of the
+source CSVs, recorded in the bundle and the feature cache key.
+
+## 7. Data quality
+
+| Check | Where | Action on failure |
+|---|---|---|
+| Schema, types, ranges of source tables | Offline build (Pandera) | Fail the run |
+| Grain: one row per applicant after every join | Offline build (existing asserts) | Fail the run |
+| Point-in-time check | Offline build | Report counts; fail above a threshold set in config |
+| Request shape and contract ranges | API | 422 with field-level errors |
+| Batch file schema | Batch job | Reject file or mark rows invalid; valid rows proceed |
+| Sentinel values (`DAYS_EMPLOYED = 365243`) | Shared builder | Mapped to NaN plus flag, as today |
+
+## 8. Prediction and decision history
+
+Predictions, feature vectors, assessments, decisions and review decisions are
+**insert-only**. Corrections create new records that reference the old ones.
+This is what makes replay possible: re-running the decision engine with a
+stored feature vector, model version and policy version must reproduce the
+stored recommendation. A mismatch is reported, not overwritten.
+
+## 9. Outcomes (delayed labels)
+
+Default outcomes arrive long after scoring in a real lender. Here,
+`loan_outcomes` can be filled from the frozen holdout's labels for imported
+rows. That is labelled a **simulated outcome feed** wherever it is shown.
+Monitoring uses it to compute delayed-label AUC and calibration.

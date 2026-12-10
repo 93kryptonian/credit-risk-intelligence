@@ -1,0 +1,24 @@
+# Exact pins for the reference environment: Python 3.11 (scipy and
+# scikit-learn at these versions need >=3.11). `requirements-lock.txt` is the
+# full `pip freeze` of the environment these results were produced in.
+#
+# Why these specific constraints:
+#   * numpy==1.26.4 / pandas==2.2.2 -- the versions the results of record
+#     were produced with (see requirements-lock.txt).
+#   * xgboost==2.1.4 -- xgboost 3.x writes the model base score as "[5E-1]",
+#     which shap<=0.49 cannot parse (SHAP stage fails with "could not convert
+#     string to float"). Every shap release that handles xgboost 3 requires
+#     numpy>=2, which would change the numpy pin above.
+#   * pyarrow==21.0.0 -- verified to import under numpy 1.26 (pyarrow 26
+#     requires numpy>=2 and breaks the feature cache).
+pandas==2.2.2
+numpy==1.26.4
+scikit-learn==1.9.1
+xgboost==2.1.4
+scipy==1.17.1
+
+# Exercised by the pipeline: SHAP explainability, cached feature matrix,
+# calibration reliability plot (src/calibration.py).
+shap==0.49.1
+pyarrow==21.0.0
+matplotlib==3.11.2
