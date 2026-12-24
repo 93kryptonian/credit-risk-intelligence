@@ -1,6 +1,6 @@
-"""Tests for the run-completeness check in credit_risk_model.py."""
+"""Tests for the run-completeness check in creditrisk_ml.training."""
 
-from credit_risk_model import EXPECTED_ARTIFACTS, missing_artifacts
+from creditrisk_ml.training import EXPECTED_ARTIFACTS, missing_artifacts
 
 
 def test_empty_directory_reports_every_expected_artifact(tmp_path):

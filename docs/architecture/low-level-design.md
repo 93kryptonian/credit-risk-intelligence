@@ -1,66 +1,158 @@
 # Low-level design
 
-Status: Phase 0 design. Module layout, interfaces and sequences for the MVP.
-Not implemented.
+Status: revised 2026-12-11 (ADR-017). The ML library interfaces in section 2
+are implemented (Batch 1). Everything else is a plan for Batch 2 (backend)
+and Batch 3 (frontend), to be refined when implemented.
 
-## 1. Backend package layout
+## 1. Backend package layout (planned, Batch 2)
 
 ```
 backend/app/
 ├── main.py                  # app factory, middleware, router registration
 ├── config.py                # pydantic-settings; env vars only, no secrets in code
 ├── api/v1/                  # routers: thin, translate HTTP <-> service calls
-│   ├── applicants.py  applications.py  assessments.py  decisions.py
-│   ├── review.py  batch.py  policies.py  portfolio.py  models.py
-│   ├── monitoring.py  audit.py  auth.py  health.py
-├── services/                # use cases; own transactions; emit audit events
+│   ├── auth.py  applicants.py  applications.py  assessments.py
+│   ├── review.py  portfolio.py  models.py  health.py
+├── services/                # use cases; own transactions
 ├── modules/
 │   ├── intake/              # contract validation, completeness
-│   ├── scoring/             # ModelRuntime, Scorer
-│   ├── explanation/         # points, contributions, reason codes
-│   ├── decisioning/         # pure policy engine, queue selection
-│   ├── review/              # case state machine
-│   ├── portfolio/  monitoring/  registry/  audit/  identity/
+│   ├── scoring/             # model runtime: verified bundles, both scorers
+│   ├── explanation/         # adapts creditrisk_ml explanations for storage and API
+│   ├── rules/               # pure risk rules
+│   ├── review/              # status lifecycle, queue ordering, overrides
+│   ├── portfolio/  models/  identity/
 ├── persistence/
 │   ├── orm.py  repositories/  migrations/ (Alembic)
-├── jobs/                    # worker loop, batch scoring, monitoring snapshot
-└── observability/           # logging config, metrics, request-ID middleware
+└── observability/           # logging config, request-ID middleware
 ```
 
 Dependency direction: `api` → `services` → `modules` → (`creditrisk_ml`,
 repository interfaces). `persistence` implements the repository interfaces.
-`modules/decisioning` has no imports from other modules. Enforced with
-`import-linter` contracts in CI.
+`modules/rules` imports nothing from other modules. A small test checks these
+import rules; a dedicated tool is not needed at this size.
+
+There is no worker process: assessment is a synchronous request, and no
+feature in the four-batch plan needs background jobs.
 
 ## 2. Core interfaces
 
+### Implemented ML library interfaces (Batch 1)
+
 ```python
-class FeatureBuilder(Protocol):
-    contract_version: str
-    def build(self, application: ApplicationInput, history: HistorySnapshot) -> FeatureVector: ...
+# creditrisk_ml.contract
+class FeatureContract:                       # frozen; serialised as feature_contract.json
+    def validate(self, inputs: pd.DataFrame) -> ValidatedInput: ...  # raises InputValidationError
+    def build_model_matrix(self, validated: pd.DataFrame) -> pd.DataFrame: ...  # ValidatedInput.frame
 
-class Scorer(Protocol):
-    model_version_id: UUID
-    def score(self, features: FeatureVector) -> ModelScore: ...
-    # ModelScore: raw_score, pd (calibrated), scorecard_points (scorecard only)
+# creditrisk_ml.bundle
+def load_bundle(path, expected_manifest_sha256: str, *, check_runtime: bool = True) -> ModelBundle: ...
+def export_bundle(...) -> ExportedBundle:   # refuses an existing directory
 
-class Explainer(Protocol):
-    def explain(self, features: FeatureVector, score: ModelScore) -> Explanation: ...
-    # scorecard: points breakdown + validated reason codes; XGBoost: SHAP values
-
-class PolicyEngine(Protocol):
-    def evaluate(self, policy: PolicyDefinition, assessment: AssessmentInput) -> DecisionOutcome: ...
-
-class QueueSelector(Protocol):
-    def select(self, policy: PolicyDefinition, candidates: Sequence[QueueCandidate],
-               already_open: int) -> QueueSelection: ...
+# creditrisk_ml.inference
+class PDScorer:
+    def __init__(self, bundle: ModelBundle, clock: Callable[[], str] = ...): ...  # ISO-8601 UTC
+    def score(self, inputs: pd.DataFrame, request_ids: Sequence[object] | None = None) -> list[ScoreResult]: ...
+    def score_one(self, record: Mapping[str, object], request_id: str | None = None) -> ScoreResult: ...
+    def score_frame(self, inputs: pd.DataFrame, request_ids: Sequence[object] | None = None) -> pd.DataFrame: ...
 ```
 
-`ModelRuntime` holds loaded bundles keyed by model version ID. It verifies
-the bundle sha256 and library versions on load and swaps atomically on
-promotion. Requests in flight keep the runtime they started with.
+`FeatureContract.validate` plus `features.derive_features` is the feature
+builder; `PDScorer` returns a calibrated PD with model and contract identity.
+Errors: `InputValidationError` (field-level list, maps to a 422 response),
+`BundleIntegrityError`, `BundleFormatError`, `UnsupportedBundleVersionError`,
+`EnvironmentMismatchError`, `ScoringError`; all derive from
+`CreditRiskMLError`.
 
-## 3. Online scoring sequence
+### Planned explanation interface (Batch 2, in `creditrisk_ml`)
+
+One result type for both model families. Consumers do not need to know
+whether it came from the scorecard's points or from tree SHAP. The shape below
+is the design intent and is finalised in Batch 2.
+
+```python
+@dataclass(frozen=True)
+class Contribution:
+    feature: str                 # contract feature id
+    label: str                   # plain-language label from documented metadata
+    value: float | None          # the applicant's value for the feature
+    amount: float                # contribution, in the explanation's unit
+    direction: Literal["raises_risk", "lowers_risk", "neutral"]
+    reason_eligible: bool        # from the eligibility classes; never a free choice. False rows stay in the explanation
+
+@dataclass(frozen=True)
+class Explanation:
+    model_id: str; model_version: str
+    feature_contract_version: str; bundle_manifest_sha256: str
+    method: str; method_version: str      # "scorecard_points" | "tree_shap"
+    output_space: str                     # what is explained
+    unit: str                             # "points" or "log-odds"
+    baseline: float
+    explained_output: float               # the model output the contributions reconstruct
+    contributions: tuple[Contribution, ...]   # stable order
+    reconstruction_error: float           # |baseline + sum(contributions) - explained_output|
+    explained_at: str
+
+def explain(bundle: ModelBundle, validated_input) -> list[Explanation]: ...
+def reason_codes(explanation: Explanation, catalog: ReasonCodeCatalog, *, limit: int) -> list[ReasonCode]: ...
+```
+
+Semantics, stated once so they are not repeated per screen:
+
+| Model | Output space explained | Unit | Direction | Reconstruction |
+|---|---|---|---|---|
+| Scorecard (champion) | The integer scorecard score | Points, measured against a typical applicant | Higher points lower the estimated risk (the calibrator takes the negative of the points). A factor *below* typical raises the estimate | Typical-applicant score plus the per-factor differences equal the score exactly. The underlying identity, base points plus factor points equal the score, was verified in Batch 1's points check |
+| XGBoost (challenger) | The model's raw output before calibration | Log-odds | Positive contributions raise the estimated risk | Baseline plus contributions equal the raw output within a documented tolerance (validated in Batch 2) |
+
+The existing reason-code method measures each factor against the median of its
+feature's bin points (`points_vs_median`), so the "typical applicant" is the
+median-bin applicant, not a population-weighted one. **Batch 2 keeps that
+baseline** (owner decision, ADR-017), because the baseline decides which
+factors count as costing points. A different baseline would be a separate,
+documented change.
+
+Calibration is **not** part of either explanation. The calibrator is
+nonlinear, so contributions do not add up to the calibrated PD; the PD is
+shown separately, and no document or screen implies otherwise. An explanation
+describes the model, not causes in the applicant's life.
+
+Reason codes come from the scorecard's contributions (ADR-013), through a
+versioned catalog:
+
+1. Take contributions with direction `raises_risk` and `reason_eligible`.
+2. Map each feature to a catalog code. Several features may map to one code
+   (for example the two age features, or the external-score aggregates); a
+   code appears once, with the combined contribution.
+3. Rank codes by contribution size (for the scorecard, the largest shortfall
+   against a typical applicant first); tie-break by catalog order, so output
+   is fully deterministic.
+4. Return the first `limit` (configurable).
+5. Each code carries its source features and contributions, for traceability.
+
+Eligibility is an explicit class per feature: *eligible*, *barred-protected*
+or *barred-pending*, with aliases and derived features listed. A feature
+without an entry is barred-pending
+([product-requirements.md](../product/product-requirements.md#6-protected-attributes-and-explanation-eligibility)).
+Barred features are excluded in step 1 only. They remain in
+`Explanation.contributions` with `reason_eligible = false`, so the complete
+breakdown still adds up to the score and the influence of a barred feature is
+never concealed. The classes are configuration read by the explanation layer;
+they do not change the model. No LLM is involved in any step.
+
+### Planned backend interfaces (Batch 2)
+
+```python
+class ModelRuntime:
+    """Loads bundles through model references; verifies the trusted digest and library versions."""
+    def champion(self) -> LoadedModel: ...
+    def challenger(self) -> LoadedModel | None: ...
+
+def apply_rules(rule_set: RuleSet, inputs: RuleInputs) -> RuleOutcome: ...   # pure
+
+class AssessmentService:
+    def assess(self, application_id: UUID, actor: User) -> Assessment: ...
+```
+
+## 3. Assessment sequence (planned)
 
 ```mermaid
 sequenceDiagram
@@ -70,130 +162,97 @@ sequenceDiagram
     participant API as FastAPI router
     participant S as AssessmentService
     participant I as Intake
-    participant F as FeatureBuilder (creditrisk_ml)
-    participant R as ModelRuntime
-    participant E as Explainer
-    participant P as PolicyEngine
-    participant Q as Review queue
+    participant R as ModelRuntime (creditrisk_ml)
+    participant X as Explanations (creditrisk_ml)
+    participant U as Risk rules
     participant DB as PostgreSQL
 
-    A->>UI: Submit application
+    A->>UI: Submit application, or press Assess
     UI->>API: POST /api/v1/applications/{id}/assessments
-    API->>API: authenticate, authorise (analyst), request ID
+    API->>API: authenticate, authorise, request ID
     API->>S: assess(application_id, actor)
-    S->>DB: load application + history snapshot, active policy, champion/challenger versions
-    S->>I: validate contract, check snapshot as_of ≤ submitted_at
+    S->>DB: load application, history snapshot, rule set, model references
+    S->>I: validate against the feature contract, snapshot as_of <= submitted_at
     I-->>S: completeness, warnings
-    S->>F: build features
-    F-->>S: feature vector (+ hash)
-    S->>R: score champion, score challenger (shadow)
-    R-->>S: raw scores, calibrated PDs, scorecard points
-    S->>E: explain
-    E-->>S: points, contributions, reason codes
-    S->>P: evaluate(policy, assessment input)
-    P-->>S: recommendation, band, trace, requires_review
-    S->>DB: insert feature_vector, predictions, assessment, decision_outcome, audit_events (one transaction)
-    alt requires review
-        S->>Q: enqueue case (status QUEUED, priority key)
+    S->>DB: existing current assessment with same input hash and model versions?
+    alt already assessed
+        S-->>API: existing assessment
+    else new
+        S->>R: score champion and challenger
+        R-->>S: calibrated PDs, scorecard score
+        S->>X: explain both, reason codes
+        X-->>S: explanations, reason codes
+        S->>U: apply rules
+        U-->>S: band, flags, suggestion, priority, trace
+        S->>DB: insert assessment (supersede previous), set status AWAITING_REVIEW, history event
     end
-    S-->>API: assessment + decision outcome
-    API-->>UI: 201 Created
-    UI-->>A: PD, band, explanation, recommendation
+    S-->>API: assessment
+    API-->>UI: 201 Created or 200 OK
 ```
 
-Failure handling: a contract violation returns 422 and nothing is persisted
-except an audit event. A missing or unverifiable bundle returns 503 with
-`MODEL_UNAVAILABLE`. A failure after scoring rolls back the whole
-transaction, so there is never a prediction without its decision record.
+Failure handling: a contract violation returns 422 with field errors and the
+application keeps its status. A missing or unverifiable bundle returns 503
+`MODEL_UNAVAILABLE` and the application shows *scoring failed*. A failure after
+scoring rolls the transaction back, so there is never an assessment without
+its history event.
 
-## 4. Batch scoring sequence
+## 4. Review workflow (planned)
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor A as Analyst
-    participant API as FastAPI
-    participant J as BatchService
-    participant DB as PostgreSQL
-    participant W as Worker process
-    participant S as AssessmentService
+- `GET /review-queue` returns applications in `AWAITING_REVIEW`, ordered by the
+  rule set's `queue_order`.
+- Taking an application is an atomic `AWAITING_REVIEW → IN_REVIEW` transition
+  that records the analyst. A second analyst gets 409. Releasing reverses it.
+- Recording a recommendation validates the override rule (reason and
+  justification required when the recommendation departs from the suggestion)
+  and writes the recommendation and the history event in one transaction.
+- Review history is append-only; corrections are new events.
 
-    A->>API: POST /api/v1/batch-jobs (CSV, Idempotency-Key)
-    API->>J: create job
-    J->>J: validate file schema (Pandera), size and row limits
-    J->>DB: insert batch_job (PENDING, pinned model + policy versions), staged rows
-    API-->>A: 202 Accepted, job id
-    loop until no pending jobs
-        W->>DB: claim job (FOR UPDATE SKIP LOCKED)
-        loop chunks of N rows
-            W->>S: assess rows with pinned versions
-            S->>DB: insert results per row (valid) / row errors (invalid)
-            W->>DB: update progress
-        end
-        W->>DB: mark COMPLETED or FAILED, summary
-    end
-    A->>API: GET /api/v1/batch-jobs/{id}
-    A->>API: GET /api/v1/batch-jobs/{id}/results
-```
+## 5. Error model
 
-Batch jobs use the same `AssessmentService` as online scoring, with model and
-policy versions pinned at submission so a promotion mid-job cannot mix
-versions. Batch-scored referrals enter the same capacity-limited queue.
-
-## 5. Review workflow
-
-- `GET /review-queue` returns `OPEN` cases for the current period, ordered by
-  priority.
-- Claiming a case is an atomic `QUEUED/OPEN → IN_REVIEW` transition with
-  `assigned_to`. A second claim gets 409.
-- The decision endpoint validates the override rule (reason required if the
-  final decision differs from the recommendation) and separation of duties.
-  It writes `review_decisions` and an audit event in one transaction.
-
-## 6. Error model
-
-All errors use RFC 9457 `application/problem+json` with a stable `code`:
+All errors use RFC 9457 `application/problem+json` with a stable `code`, and
+messages the frontend can show without translation:
 
 | HTTP | `code` examples |
 |---|---|
 | 400 | `MALFORMED_REQUEST` |
-| 401 / 403 | `UNAUTHENTICATED`, `FORBIDDEN`, `SEPARATION_OF_DUTIES` |
+| 401 / 403 | `UNAUTHENTICATED`, `FORBIDDEN` |
 | 404 | `NOT_FOUND` |
-| 409 | `CASE_ALREADY_CLAIMED`, `POLICY_NOT_DRAFT`, `IDEMPOTENCY_CONFLICT` |
-| 422 | `CONTRACT_VIOLATION` (with field errors), `SNAPSHOT_AFTER_SUBMISSION`, `POLICY_MODEL_INCOMPATIBLE` |
+| 409 | `APPLICATION_ALREADY_TAKEN`, `INVALID_STATUS_TRANSITION` |
+| 422 | `CONTRACT_VIOLATION` (with field errors), `SNAPSHOT_AFTER_SUBMISSION`, `OVERRIDE_JUSTIFICATION_REQUIRED` |
 | 503 | `MODEL_UNAVAILABLE` |
 
 Error responses never include stack traces or applicant attributes.
 
-## 7. Configuration
+## 6. Configuration
 
 `pydantic-settings` reads environment variables (`CRI_DATABASE_URL`,
 `CRI_BUNDLE_DIR`, `CRI_JWT_SECRET`, `CRI_LOG_LEVEL`, …). `.env.example`
-documents them with placeholder values. Startup fails if a required secret
-is missing or still set to a placeholder outside `development`.
+documents them with placeholder values. Startup fails if a required secret is
+missing or still a placeholder outside `development`.
 
-## 8. Frontend structure
+## 7. Frontend structure (planned, Batch 3)
 
 ```
 frontend/src/
-├── api/            # OpenAPI-generated types + TanStack Query hooks
+├── api/            # types and client generated from the OpenAPI document
 ├── features/
-│   ├── dashboard/  applications/  assessment/  review/
-│   ├── portfolio/  monitoring/  governance/  auth/
+│   ├── dashboard/  applications/  assessment/  workbench/
+│   ├── portfolio/  models/  auth/
 ├── components/ui/  # shadcn/ui
-├── lib/            # zod schemas, formatting (PD, money with neutral currency label)
+├── lib/            # formatting (estimate, money with a neutral currency label), plain-language labels
 └── routes/
 ```
 
-| Page | Content |
+| Area | Content |
 |---|---|
-| Dashboard | Queue load vs capacity, recommendation mix, capacity exceptions, model and policy in force |
-| Applications | Table (TanStack Table), filters, new-application form (React Hook Form + Zod) |
-| Assessment | PD with band and population caveat, scorecard points, contributions, reason codes, rule trace, challenger evidence |
-| Review workbench | Queue, claim, decide, override reason |
-| Portfolio | Band distribution, decisions over time, override analytics (Recharts) |
-| Monitoring (R2) | PSI, agreement, delayed-label metrics |
-| Governance | Model versions, model cards, policy versions, approvals, audit log |
+| Dashboard | Waiting applications and wait time, recent volume, risk distribution, a few indicators |
+| Applications | Search, filter and sort table; new-application form |
+| Application detail | Applicant, loan, completeness, risk assessment, history |
+| Credit assessment | Estimate, key risk factors, what raises and lowers the estimate, second opinion, caveats |
+| Analyst workbench | Queue, take, notes, recommendation, override justification |
+| Portfolio | Risk distribution, trends, segments, overrides |
+| About the models | Technical detail and offline metrics, per model version |
 
 The UI hides actions the user's role cannot perform, but authorisation is
-enforced only by the backend.
+enforced only by the backend. Screen and wording requirements:
+[ux-requirements.md](../product/ux-requirements.md).

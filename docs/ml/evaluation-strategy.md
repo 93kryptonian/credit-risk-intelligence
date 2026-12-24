@@ -1,17 +1,21 @@
 # Evaluation strategy
 
-Status: Phase 0 design. Most offline metrics below are already computed by
-the existing pipeline (`ml/src/evaluation.py`, `ml/src/calibration.py`). The rest are
-marked as new.
+Status: revised 2026-12-11 (ADR-017). Most offline metrics below are already
+computed by the existing pipeline (`ml/src/creditrisk_ml/evaluation.py`,
+`ml/src/creditrisk_ml/calibration.py`). Metrics for explanations are planned
+for Batch 2. Fairness, policy evaluation and online monitoring are deferred.
+Everything here is **offline evaluation on a historical dataset**; the
+application shows it only in the model information area, labelled that way,
+and never as live performance.
 
 ## 1. Principles
 
 - Default is rare (8.07%). Accuracy is never reported; a constant "no
   default" predictor scores 91.9%.
 - **Model performance** (discrimination and calibration of PD) is reported
-  separately from **decision outcomes** (what a policy does with PD at a given
-  capacity) and from **business scenarios** (money under assumptions). All
-  three are labelled.
+  separately from **review outcomes** (what the rules and analysts do with PD)
+  and from **business scenarios** (money under assumptions). All three are
+  labelled.
 - Every headline metric has an interval. Bootstrap intervals over holdout rows
   are conditional on the fitted model and do not capture training
   variability. This is stated wherever they appear.
@@ -53,8 +57,11 @@ marked as new.
 
 ### Capacity-constrained ranking
 
-The review team can examine K applications per period. The policy expresses
-capacity as a share of applications (illustrative default 15%).
+Analysts work the review queue from the top, so how well PD ordering
+concentrates defaults near the top is evidence that prioritisation helps. The
+metrics below use a review capacity expressed as a share of applications
+(illustrative default 15%). A hard capacity limit in the product is deferred;
+the metrics remain valid for any share.
 
 | Metric | Definition |
 |---|---|
@@ -64,8 +71,11 @@ capacity as a share of applications (illustrative default 15%).
 | Gain curve | Cumulative share of defaults captured vs share reviewed |
 | Approved-book default rate | Default rate among applications not referred or declined |
 
-Reported at the policy's capacity and over a sweep (5–30%). Existing:
-`capacity_analysis`, `business_impact_simulation`. Gain curve and KS are new.
+Reported at a stated capacity and over a sweep (5–30%). Existing:
+`capacity_analysis`, `business_impact_simulation`. Since Phase 1 Batch 1 the
+sweep is computed on the holdout for both models (previously XGBoost only)
+and stored in each bundle's metadata as `ranking_at_review_capacity`. Gain
+curve and KS are new.
 
 ### Stability and segments
 
@@ -74,7 +84,7 @@ Reported at the policy's capacity and over a sweep (5–30%). Existing:
 - AUC and calibration per segment: data availability and thin file, number
   of external scores, age band, income band, contract type.
 
-### Fairness (R2)
+### Fairness (deferred)
 
 For gender, age band and family status (used for auditing only, never as
 features or in reason codes): AUC, calibration, review share and decline rate
@@ -83,12 +93,14 @@ attribute). A gap above a rule of thumb (AUC gap > 0.03, relative calibration
 gap > 20%) triggers a written caveat. The audit is exploratory and is not a
 legal or regulatory fairness certification.
 
-### Decision outcomes (policy evaluation)
+### Review outcomes (partly planned, Batch 2 API)
 
-For a policy version on a scored cohort: approval, referral and decline
-rates, referral load vs capacity, capacity exceptions, override rate, and
-default rate by recommendation and final decision (with recorded outcomes).
-Computed by the policy simulation (R2), separate from model metrics.
+Portfolio analytics report the mix of system suggestions and analyst
+recommendations, the override rate by reason, and the review queue's waiting
+time. These are descriptive counts of what happened in the application. Default
+rate by recommendation needs recorded outcomes, which are deferred, and
+simulating a rule set on a historical cohort is deferred with policy
+simulation.
 
 ### Business scenarios
 
@@ -103,18 +115,22 @@ proxies are "proxy loss under the assumed LGD".
 |---|---|
 | Leakage tests (noise-label CV, holdout tripwire) | Unit tests, CI |
 | Calibration positive and negative controls | Unit tests, CI |
-| Serving parity on sample rows | Integration test, run when a bundle is built |
-| Bundle integrity (hashes, library versions, contract) | Bundle loader and registration |
-| Promotion criteria | Governance checklist ([modeling-strategy.md](modeling-strategy.md#5-model-selection-and-championchallenger)) |
+| Serving parity on the full holdout | Run by every training run (`serving_parity.json`); implemented in Batch 1 |
+| Bundle integrity (hashes, library versions, contract) | Bundle loader; the trusted digest comes from the model reference |
+| Explanation reconstruction (scorecard exact, XGBoost within tolerance) | Tests on a real bundle; planned, Batch 2 |
+| Criteria for replacing the champion | Checklist ([modeling-strategy.md](modeling-strategy.md#5-model-selection-and-championchallenger)); standing rule, not a scheduled workflow |
 
-## 5. Online monitoring metrics
+## 5. Online monitoring metrics (deferred)
+
+Not planned for the four batches: the project has no live traffic. Kept as
+the design for a deployment that does.
 
 | Metric | Window | Label needed |
 |---|---|---|
 | Score and PD distribution, PSI vs reference | Daily, weekly | No |
 | Top-feature PSI and missing-rate drift | Weekly | No |
 | Champion–challenger band agreement | Daily | No |
-| Recommendation mix, referral load, capacity exceptions, overrides | Daily | No |
+| Suggestion and recommendation mix, queue waiting time, overrides | Daily | No |
 | AUC, PR-AUC, calibration, precision@K | When outcomes arrive | Yes (simulated feed in this project) |
 
 PSI bands follow common practice: < 0.10 stable, 0.10–0.25 investigate,

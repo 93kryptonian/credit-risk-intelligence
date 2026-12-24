@@ -6,9 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.data import DEFAULT_SPLIT_SEED, RANDOM_STATE, PipelineConfig
-from src.models import build_scorecard_model, cv_splitter, repeated_cv_auc
-from src.woe import IVSelector, WOETransformer, select_by_iv
+from creditrisk_ml.config import DEFAULT_SPLIT_SEED, RANDOM_STATE, PipelineConfig
+from creditrisk_ml.models import build_scorecard_model, cv_splitter, repeated_cv_auc
+from creditrisk_ml.woe import IVSelector, WOETransformer, select_by_iv
 
 SELECTION = {"min_iv": 0.0, "max_iv": 10.0, "top_n": 5}
 

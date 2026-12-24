@@ -1,4 +1,4 @@
-"""Tests for src/woe.py: WOE binning, Information Value selection, and the
+"""Tests for creditrisk_ml.woe: WOE binning, Information Value selection, and the
 points-based scorecard conversion. Uses small synthetic datasets with a
 known monotonic relationship so the expected direction of every output is
 known in advance."""
@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.models import build_scorecard_model
-from src.woe import WOETransformer, scorecard_base_score, scorecard_points, select_by_iv
+from creditrisk_ml.models import build_scorecard_model
+from creditrisk_ml.woe import WOETransformer, scorecard_base_score, scorecard_points, select_by_iv
 
 
 def make_monotonic_data(n=1000, seed=0):

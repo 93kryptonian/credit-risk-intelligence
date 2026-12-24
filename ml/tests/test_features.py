@@ -1,10 +1,10 @@
-"""Tests for src/features.py: business feature derivation and model-input
+"""Tests for creditrisk_ml.features: business feature derivation and model-input
 preparation."""
 
 import pandas as pd
 import pytest
 
-from src.features import EXCLUDED_FEATURES, build_business_features, prepare_model_inputs
+from creditrisk_ml.features import EXCLUDED_FEATURES, build_business_features, prepare_model_inputs
 
 
 def minimal_application_frame():

@@ -1,11 +1,11 @@
-"""Tests for src/data.py: safe division, dtype downcasting, and the
+"""Tests for creditrisk_ml.data: safe division, dtype downcasting, and the
 DAYS_EMPLOYED sentinel fix. These are the pure-logic pieces that don't
 require the Kaggle CSVs on disk."""
 
 import numpy as np
 import pandas as pd
 
-from src.data import DAYS_EMPLOYED_SENTINEL, downcast_frame, fix_days_employed, safe_divide
+from creditrisk_ml.data import DAYS_EMPLOYED_SENTINEL, downcast_frame, fix_days_employed, safe_divide
 
 
 class TestSafeDivide:

@@ -1,95 +1,93 @@
 # High-level design
 
-Status: Phase 0 design. Describes the planned system. Nothing here is
-implemented except the offline modelling pipeline
-([current-state-assessment.md](current-state-assessment.md)).
+Status: revised 2026-12-11 for the product-first direction (ADR-017).
+Implemented: the ML core (`ml/src/creditrisk_ml`, Phase 1 Batch 1). Planned:
+the backend and database (Batch 2), the frontend (Batch 3), integration and
+deployment (Batch 4). See [scope-and-roadmap.md](../product/scope-and-roadmap.md).
 
 ## 1. System context
 
 ```mermaid
 flowchart LR
     analyst([Credit analyst])
-    reviewer([Credit reviewer])
-    riskmgr([Risk manager])
-    governance([Model risk / governance])
     admin([Administrator])
 
     subgraph CRI[CreditRisk Intelligence]
         web[Web application]
-        api[Platform API]
+        api[Backend API]
     end
 
     kaggle[(Home Credit dataset<br/>local copy, user-downloaded)]
     training[Offline training pipeline]
 
     analyst --> web
-    reviewer --> web
-    riskmgr --> web
-    governance --> web
     admin --> web
     web --> api
     kaggle --> training
     training -- model bundle --> api
 ```
 
-External dependencies are deliberately few: the dataset (downloaded by the
-user under Kaggle's rules, never shipped) and the container runtime. There are
-no calls to credit bureaus, payment systems or language-model APIs. Credit
-history enters as a pre-aggregated snapshot attached to an application,
-standing in for a bureau pull.
+The application serves one primary user, the credit analyst
+([product-requirements.md](../product/product-requirements.md)). External
+dependencies are deliberately few: the dataset (downloaded by the user under
+Kaggle's rules, never shipped) and the container runtime. There are no calls
+to credit bureaus, payment systems or language-model APIs. Credit history
+enters as a pre-aggregated snapshot attached to an application, standing in
+for a bureau pull.
 
 ## 2. Architectural style
 
 A **modular monolith**: one backend deployable, one frontend, one database,
 plus an offline training pipeline that produces versioned model bundles.
 
-Why not microservices: a single team, one database, no independent scaling
-or release cadence between modules, and strong consistency needs between
-prediction, decision and audit records. Module boundaries are enforced in
-code (import rules, separate packages) so a module could be extracted later if
-a real need appears.
+Why not microservices: one team, one database, no independent scaling or
+release cadence between modules, and a need for consistency between an
+assessment and its review history. Module boundaries are kept in code so a
+module could be extracted later if a real need appeared. No such need is
+anticipated.
 
-## 3. High-level architecture
+The ML package stays independent of the application. It knows nothing about
+HTTP, the database or users. The backend orchestrates the workflow and calls
+the package through stable interfaces.
+
+## 3. Architecture
 
 ```mermaid
 flowchart TB
     subgraph Client
-        spa[React SPA<br/>TypeScript, Vite, TanStack Query]
+        spa[React SPA<br/>TypeScript, Vite, Tailwind, shadcn/ui]
     end
 
-    subgraph Backend[FastAPI backend - modular monolith]
-        http[HTTP layer<br/>routers, auth, validation, problem+json]
-        app[Application services<br/>use-case orchestration, transactions]
+    subgraph Backend[FastAPI backend]
+        http[HTTP layer<br/>routers, auth, validation, errors]
+        app[Application services<br/>use cases, transactions]
         subgraph Domain[Domain modules]
             intake[Intake]
             scoring[Scoring]
-            explain[Explanation]
-            decision[Decision engine]
+            explain[Explanation adapter]
+            rules[Risk rules]
             review[Review workflow]
             portfolio[Portfolio analytics]
-            monitoring[Monitoring]
-            registry[Model registry]
-            audit[Audit]
+            models[Model references]
             identity[Identity and access]
         end
         repo[Repository layer<br/>SQLAlchemy]
-        worker[Job worker<br/>same codebase, separate process]
     end
 
-    subgraph ML[ML core library - shared]
-        features[Feature contract and builder]
-        bundle[Model bundle loader]
-        calib[Calibration]
+    subgraph ML[creditrisk_ml - shared library]
+        features[Feature contract and derivation]
+        bundle[Bundle loader and verifier]
+        scorer[PD scorer]
+        expl[Explanations and reason codes<br/>Batch 2]
     end
 
     db[(PostgreSQL)]
-    store[(Model bundle store<br/>filesystem volume)]
-    train[Offline training pipeline<br/>CLI]
+    store[(Bundle store<br/>filesystem volume)]
+    train[Offline training CLI]
 
     spa -->|HTTPS JSON /api/v1| http
     http --> app --> Domain
     Domain --> repo --> db
-    worker --> app
     scoring --> ML
     explain --> ML
     train --> ML
@@ -99,118 +97,77 @@ flowchart TB
 
 ### Key flows
 
-- **Online scoring**: application in, feature vector built by the shared
-  feature builder, champion and challenger scored, PD calibrated, explanation
-  computed, policy evaluated, recommendation stored, case queued if referred.
-- **Batch scoring**: CSV upload validated, job row created, worker scores in
-  chunks with a pinned model and policy version, results stored.
-- **Review**: reviewer works the capacity-limited queue and records a final
-  decision; overrides need a reason.
-- **Governance**: training produces a bundle; it is registered as a model
-  version; promotion to champion needs approval by a second user.
+- **Assess an application.** Application and history snapshot validated
+  against the feature contract; features derived by the shared code; champion
+  and challenger scored; explanations and reason codes produced; risk rules
+  applied; an immutable assessment stored; the application moves to
+  *awaiting review*.
+- **Review.** The analyst opens the queue, takes an application, reads the
+  assessment, records a recommendation (with a justification if it departs
+  from the suggestion). Every step is appended to the review history.
+- **Portfolio.** Aggregations over stored assessments and reviews feed the
+  dashboard and the portfolio screens.
+- **Models.** Training produces a bundle. An administrator records it as a
+  model reference with its trusted manifest digest; the backend loads bundles
+  only through that reference.
 
-Sequence diagrams are in [low-level-design.md](low-level-design.md).
+Sequences are in [low-level-design.md](low-level-design.md).
 
 ## 4. Components
 
-```mermaid
-flowchart LR
-    subgraph frontend[frontend/]
-        pages[Pages: dashboard, applications,<br/>assessment, review workbench,<br/>portfolio, monitoring, governance]
-        apiclient[Typed API client<br/>generated from OpenAPI]
-    end
-
-    subgraph backend[backend/app/]
-        routers[api/v1 routers]
-        services[services/]
-        modules[modules/: intake, scoring, explanation,<br/>decisioning, review, portfolio,<br/>monitoring, registry, audit, identity]
-        persistence[persistence/: models, repositories, migrations]
-        jobs[jobs/: worker, batch scoring, monitoring snapshots]
-    end
-
-    subgraph ml[ml/ - creditrisk_ml package]
-        data[data: aggregation, offline feature build]
-        feat[features: contract, builder, glossary]
-        woe[woe: scorecard]
-        models[models: XGBoost, CV]
-        cal[calibration]
-        evalm[evaluation: metrics, PSI, capacity]
-        bundle[bundle: export, load, verify]
-        training[training: pipeline CLI]
-    end
-
-    pages --> apiclient --> routers --> services --> modules --> persistence
-    jobs --> services
-    modules --> feat
-    modules --> bundle
-    modules --> evalm
-    training --> data --> feat
-    training --> woe
-    training --> models
-    training --> cal
-    training --> bundle
-```
-
-| Component | Responsibility | Depends on |
+| Component | Responsibility | Status |
 |---|---|---|
-| `ml/creditrisk_ml` | Everything model-related, shared by training and serving. Evolves from today's `ml/src/` | numpy, pandas, scikit-learn, xgboost |
-| Intake | Input contract, validation, completeness, applicants and applications | ML feature contract |
-| Scoring | Load bundles, build features, score, calibrate | ML core, registry |
-| Explanation | Scorecard points, tree contributions, reason codes | ML core |
-| Decision engine | Pure, deterministic policy evaluation, risk bands, queue priority | Nothing outside its module (inputs are plain values) |
-| Review | Queue, claims, final decisions, overrides | Decision engine outputs |
-| Portfolio | Aggregations over assessments and decisions | Persistence |
-| Monitoring | Drift, PSI, delayed-label performance | ML evaluation functions |
-| Registry | Model versions, roles, promotion | Bundle store |
-| Audit | Append-only event log | Persistence |
-| Identity | Users, roles, tokens, permission checks | Persistence |
+| `ml/src/creditrisk_ml` | Features, training, calibration, bundles, PD scoring, evaluation | **Implemented** (Batch 1) |
+| ML explanation layer | One explanation structure for both models, scorecard points, XGBoost tree SHAP, reason-code catalog, eligibility classes | Planned (Batch 2, inside `creditrisk_ml`) |
+| Intake | Validation against the feature contract, completeness, applicants and applications | Planned (Batch 2) |
+| Scoring | Load verified bundles, score both models, produce explanations | Planned (Batch 2) |
+| Risk rules | Pure rules: band, flags, suggestion, priority ([risk-rules-and-review.md](risk-rules-and-review.md)) | Planned (Batch 2) |
+| Review workflow | Queue, taking an application, recommendations, overrides, history | Planned (Batch 2) |
+| Portfolio analytics | Aggregations for dashboard and portfolio screens | Planned (Batch 2 API, Batch 3 UI) |
+| Model references | Which bundles exist, which is primary, their trusted digests | Planned (Batch 2) |
+| Identity | Users, two roles, tokens, permission checks | Planned (Batch 2) |
+| Frontend | The six analyst-facing areas and the model information area | Planned (Batch 3) |
 
-Rule: domain modules never import FastAPI or SQLAlchemy session objects.
-The decision engine imports nothing from scoring; it receives a PD and
-attributes as plain values. This is what makes policies replayable and
-testable without a model.
+Rules: domain modules never import FastAPI or SQLAlchemy session objects. The
+risk rules import nothing from scoring; they receive plain values. That keeps
+them testable without a model.
 
 ## 5. Repository layout (target)
 
 ```
 credit-risk-intelligence/
-├── ml/                     # creditrisk_ml package (from ml/src/), training CLI
-│   ├── creditrisk_ml/
+├── ml/                     # creditrisk_ml package (src layout), training CLI `creditrisk-train`
+│   ├── src/creditrisk_ml/
 │   ├── tests/
 │   └── pyproject.toml
-├── backend/                # FastAPI app, Alembic migrations, tests
-├── frontend/               # React + TypeScript + Vite
-├── deploy/                 # docker compose, Prometheus/Grafana config (R2)
+├── backend/                # FastAPI app, Alembic migrations, tests (Batch 2)
+├── frontend/               # React + TypeScript + Vite (Batch 3)
+├── deploy/                 # Docker Compose (Batch 4)
 ├── docs/
 └── .github/workflows/
 ```
 
-Today `ml/` holds `src/`, `tests/`, `credit_risk_model.py` and the pinned
-requirements. The move to `ml/creditrisk_ml` happens in Phase 1 without
-behaviour change: `ml/credit_risk_model.py` remains as a thin compatibility
-entry point, and the existing tests must pass unchanged in meaning.
+Today only `ml/`, `docs/` and `.github/` exist. `ml/` holds the installable
+package and its 222 tests.
 
 ## 6. Technology decisions
 
-Candidates were judged against actual requirements. "Deferred" means there is
-no requirement for it in the MVP; the simpler option is stated.
+Technology serves the product requirements. Each row is adopted only where a
+requirement needs it.
 
 | Technology | Decision | Justification |
 |---|---|---|
-| FastAPI, Pydantic v2 | **Adopt (MVP)** | Typed request validation and generated OpenAPI contracts |
-| SQLAlchemy 2 + Alembic | **Adopt (MVP)** | Repository layer and versioned migrations |
-| PostgreSQL | **Adopt (MVP)** | Transactional integrity across prediction, decision and audit records; JSONB for versioned payloads |
-| React, TypeScript, Vite, Tailwind, shadcn/ui, TanStack Query/Table, Recharts, React Hook Form, Zod | **Adopt (MVP)** | Target stack. Zod schemas mirror the OpenAPI contract |
-| scikit-learn, XGBoost | **Keep** | WOE + logistic scorecard (interpretable champion baseline) and XGBoost (nonlinear challenger) |
-| LightGBM | **Optional, evidence-dependent** | A second gradient-boosted tree library largely duplicates XGBoost's role. Evaluated only if a question remains open, adopted only if the same protocol shows a material gain. No gain is assumed |
-| SHAP | **Adopt for XGBoost explanations** | Challenger SHAP values are computed at serving time by XGBoost's native tree SHAP (`pred_contribs`), without the `shap` runtime dependency; the `shap` library is used offline. Scorecard explanations use points, not SHAP |
-| Pandera | **Adopt (Phase 1)** | DataFrame validation for training input and batch-scoring files; Pydantic covers single API requests |
-| MLflow | **Not adopted without a demonstrated requirement** | MVP needs version traceability, which a hashed bundle plus a `model_versions` table provides. MLflow adds experiment tracking and comparison, which becomes useful once retraining and challenger experiments run regularly |
-| DuckDB | **Not adopted without a demonstrated requirement** | Pandas with chunked reads handles the offline build today; portfolio analytics run on PostgreSQL at this scale. Reconsider if the offline build becomes memory-bound |
-| Airflow | **Not adopted without a demonstrated requirement** | Scheduled work (batch jobs, monitoring snapshots) is a handful of jobs run by the backend's worker process. Airflow's scheduler, webserver and metadata DB are not justified |
-| Job queue (Celery/Redis) | **Not adopted** | Jobs are claimed from a PostgreSQL table with `SELECT … FOR UPDATE SKIP LOCKED`; no second datastore needed |
-| Prometheus, Grafana | **R2** | MVP exposes `/metrics` and structured logs; the Prometheus and Grafana containers are added with monitoring work |
-| Docker Compose | **Adopt (MVP)** | Local reproducible stack |
-| Kubernetes, Kafka, feature store | **Not adopted** | No requirement. The feature contract plus stored feature vectors provide training-serving consistency at this scale |
+| Python, scikit-learn, XGBoost | **Keep** | WOE + logistic scorecard (interpretable champion) and XGBoost (nonlinear challenger) |
+| FastAPI, Pydantic v2 | **Adopt (Batch 2)** | Typed validation and a generated OpenAPI contract |
+| SQLAlchemy 2, Alembic | **Adopt (Batch 2)** | Repository layer and versioned migrations |
+| PostgreSQL | **Adopt (Batch 2)** | Relational data with constraints, transactions across assessment and review records, JSONB for versioned payloads |
+| React, TypeScript, Vite, Tailwind CSS, shadcn/ui | **Adopt (Batch 3)** | The target frontend stack |
+| Data fetching, tables, charts, forms (for example TanStack Query and Table, Recharts, React Hook Form, Zod) | **Chosen in Batch 3** | Selected against what the screens need; not fixed in advance |
+| Tree SHAP | **Adopt for the XGBoost explanation** | Computed from the loaded booster with XGBoost's native contributions, so serving needs no `shap` runtime dependency. The `shap` library stays offline. To be validated against the raw model output in Batch 2 |
+| Docker Compose | **Adopt (Batch 4)** | Reproducible local stack |
+| LightGBM | **Optional, evidence-dependent** | Duplicates XGBoost's role; evaluated only if a model question remains open |
+| Pandera | **Not adopted** (ADR-016) | The contract is validated in plain pandas inside the ML package |
+| MLflow, Airflow, Redis, Celery, Kafka, Kubernetes, DuckDB, feature store | **Not adopted** | No demonstrated requirement. A hashed bundle plus a model reference table covers version traceability; one synchronous request scores one application |
+| Prometheus, Grafana | **Deferred** | Basic structured logs and a health endpoint are enough for the product; reconsider with live traffic |
 
 Decision records: [decisions.md](decisions.md).

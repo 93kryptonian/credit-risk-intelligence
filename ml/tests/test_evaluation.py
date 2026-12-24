@@ -1,4 +1,4 @@
-"""Tests for src/evaluation.py: stability metrics, champion/challenger
+"""Tests for creditrisk_ml.evaluation: stability metrics, champion/challenger
 comparison, and the business impact simulation. The business_impact_
 simulation tests in particular guard the central invariant the whole
 business case rests on -- approval and review volume held constant."""
@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.evaluation import (
+from creditrisk_ml.evaluation import (
     BusinessAssumptions,
     bootstrap_auc_ci,
     business_impact_simulation,
@@ -141,3 +141,12 @@ class TestBusinessImpactSimulation:
         custom = BusinessAssumptions(monthly_applications=12_345)
         sim = business_impact_simulation(y_true, y_score, custom)
         assert sim["annualised"]["monthly_applications"] == 12_345
+
+
+def test_segment_performance_with_no_group_large_enough_is_empty():
+    from creditrisk_ml.evaluation import segment_performance
+
+    frame = pd.DataFrame(index=pd.RangeIndex(4))
+    y = pd.Series([0, 1, 0, 1])
+    table = segment_performance(frame, y, np.array([0.1, 0.6, 0.2, 0.7]), {"band": pd.Series(list("aabb"))})
+    assert table.empty and "auc" in table.columns

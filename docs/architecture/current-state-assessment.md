@@ -1,8 +1,12 @@
 # Current-state assessment
 
 Status: Phase 0 audit of the offline modelling pipeline in `ml/`, the
-baseline that CreditRisk Intelligence evolves from. This document describes what exists
-today. Nothing here is a planned capability unless it says so.
+baseline that CreditRisk Intelligence evolves from. It is a **historical
+snapshot** and describes the code as audited, before Phase 1 Batch 1. The
+status table at the end of section 3 records what Batch 1 changed. For the
+current plan see [scope-and-roadmap.md](../product/scope-and-roadmap.md); the
+disposition column below was written for the Phase 0 platform design and is
+read here in the product-first direction (ADR-017).
 
 ## 1. What exists today
 
@@ -56,15 +60,15 @@ numbers above.
 | XGBoost builder, repeated CV, OOF scores | **Preserve** | Challenger and calibration input |
 | `boosting_contributions` (native `pred_contribs`) | **Preserve** | Serving-time explanation without the `shap` dependency |
 | `ml/src/calibration.py` | **Preserve** | Protocol is sound and documented; calibrators become part of the model bundle |
-| `compare_model_agreement`, `capacity_analysis` | **Preserve, re-home** | Logic moves into the decision engine and portfolio analytics as deterministic policy and metrics |
-| `population_stability_index`, `bootstrap_auc_ci`, `segment_performance` | **Preserve, re-home** | Reused by model monitoring |
+| `compare_model_agreement`, `capacity_analysis` | **Preserve, re-home** | Agreement logic informs the risk rules' "assessments differ" flag; capacity analysis stays as offline evidence that PD ordering helps prioritisation |
+| `population_stability_index`, `bootstrap_auc_ci`, `segment_performance` | **Preserve** | Offline evaluation; reuse for monitoring is deferred |
 | `business_impact_simulation`, `BusinessAssumptions` | **Preserve as analysis** | Offline scenario analysis in neutral currency units; every value is a labelled, illustrative assumption |
 | `run_pipeline` orchestrator | **Refactor** | One long function mixes training, evaluation, reporting and an example explanation; it has to export a model bundle |
 | Deterministic reason codes | **Preserve, extend** | Needs the shared protected-attribute exclusion and stable reason-code identifiers |
 | LLM-based reason-code wording | **Removed** | Not part of this repository (ADR-008). Reason codes are deterministic |
 | Walkthrough notebook | **New (planned)** | A neutral walkthrough regenerated from the run of record |
 | Model persistence | **New** | Only calibrators are saved (`calibrators.joblib`); base models, bin tables and the feature contract are not persisted, so nothing can be served |
-| Service, API, database, UI, auth, audit, monitoring | **New** | Not present |
+| Service, API, database, UI, auth, review history | **New** | Not present; planned in Batches 2–4. Monitoring is deferred |
 
 ## 3. Technical debt
 
@@ -101,6 +105,30 @@ Ordered by impact on the platform work.
     and relevant to which model drives decisions.
 13. **Generic package name.** The ML package is named `src`; renaming it is
     part of ADR-002.
+
+**Status after Phase 1 Batch 1.** The list above is the audit as written.
+Changes since:
+
+| Item | Status |
+|---|---|
+| 1 No inference artifact | Resolved: versioned JSON-only bundles with a verified loader ([model-bundle.md](../ml/model-bundle.md)) |
+| 2 Not an installable package | Resolved: `ml/src/creditrisk_ml`, dependencies split into core, `train` and `dev` extras |
+| 3 Feature function mutates its input | Resolved (test) |
+| 4 Feature cache key | Resolved: a sidecar key with data fingerprint, feature-definitions version, package version, sample and seed; a mismatching cache is rebuilt |
+| 5 Point-in-time guards implicit | Resolved for what the data allows: explicit per-table scan, counts recorded in `point_in_time.json`, optional failure threshold. Out-of-time validation is still impossible |
+| 6 PSI in-sample vs holdout | Partly: bundles store holdout PD quantiles as the monitoring reference. The train-vs-holdout PSI line in the training log is kept as a diagnostic so the methodology output is unchanged |
+| 7 `except BaseException` | Resolved (`except Exception`) |
+| 8 Global warning suppression | Resolved at import time (filters only inside the CLI); `pytest.ini`: see the testing strategy |
+| 9 Categorical features unused | Open (deferred) |
+| 10 Plain-text logging | Open (Batch 2, with the API) |
+| 11 CI | Partly: coverage report added; type checking and dependency audit open |
+| 12 Scorecard segment calibration | Open (model quality, not code) |
+| 13 Generic package name | Resolved |
+
+New, found during Batch 1: `--keep-gender` has no effect, because
+`CODE_GENDER` is a string column and model inputs are numeric only. The flag
+is kept for compatibility and documented; fixing it belongs with categorical
+features.
 
 ## 4. Constraints inherited from the data
 
