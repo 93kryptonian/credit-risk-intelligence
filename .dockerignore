@@ -1,0 +1,19 @@
+# Never send these into an image build context.
+.git
+.github
+.venv
+.ruff_cache
+**/__pycache__
+**/.pytest_cache
+**/node_modules
+frontend/dist
+frontend/test-results
+frontend/playwright-report
+# Model bundles, training runs and datasets are restricted: mounted at run time, never baked in.
+ml/artifacts
+ml/home-credit-default-risk
+**/*.csv
+**/*.parquet
+.env
+.env.*
+docs

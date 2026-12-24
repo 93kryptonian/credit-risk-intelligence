@@ -1,7 +1,8 @@
 # Model bundle, scoring contract and serving parity
 
 Status: implemented in Phase 1 Batch 1 (`ml/src/creditrisk_ml/`). Library
-only: there is no HTTP API, registry table or decision engine yet.
+only: there is no HTTP API, model reference table or risk-rules module yet
+(planned for Batch 2; see [scope-and-roadmap.md](../product/scope-and-roadmap.md)).
 
 ## 1. Package layout
 
@@ -67,7 +68,7 @@ Rules:
 - `input_completeness` is the share of inputs with a value.
 - Categorical fields are not model inputs in contract 1.0.0. There are no
   category encodings and so no unseen categories. Categorical features are an
-  R2 experiment ([modeling-strategy.md](modeling-strategy.md) section 3).
+  deferred experiment ([modeling-strategy.md](modeling-strategy.md) section 3).
 
 ## 3. Shared feature derivation
 
@@ -96,7 +97,7 @@ dtypes. Another requires single-row derivation to equal batch derivation.
 
 - One bundle per model version. The scorecard (`scorecard-calibrated`) and
   XGBoost (`xgb-calibrated`) are separate bundles. Neither is designated
-  champion by the bundle; promotion is a later, evidence-based decision.
+  champion by the bundle; the role is set later, as a model reference record.
 - Bundles are immutable: export refuses an existing directory.
 - **No pickled artifacts.** The scorecard is fully described by its bins,
   WOE values, integer points and coefficients; XGBoost has a native JSON
@@ -155,8 +156,8 @@ dtypes. Another requires single-row derivation to equal batch derivation.
 | Path traversal or symbolic links pointing outside the bundle | Yes | Path validation; links refused |
 | Code execution on load | Mitigated by design | JSON only; no pickle or joblib |
 | Library drift changing predictions | Yes | Version check on load |
-| An attacker who can change both the bundle and the stored trusted digest | **No** | Needs a separate trust anchor (registry with restricted write access, signed releases). Out of scope |
-| Malicious but well-formed model parameters signed off by the trust anchor | **No** | Governance (review and approval before promotion), not integrity |
+| An attacker who can change both the bundle and the stored trusted digest | **No** | Needs a separate trust anchor (a reference store with restricted write access, signed releases). Out of scope |
+| Malicious but well-formed model parameters signed off by the trust anchor | **No** | Review of a bundle before an administrator registers it, not integrity. Approval workflows are deferred |
 | Denial of service through very large files | Partly | Bundles are read whole into memory; no size limit is enforced yet |
 
 Where the trusted digest lives: a training run writes `bundle_digests.json`
@@ -196,9 +197,13 @@ Ordering follows the input. `score_one` is a batch of one, and `score_frame`
 returns the same results as a DataFrame.
 
 The result carries a probability only: no approval, decline, referral, risk
-band, limit or review assignment. Those belong to the decision engine
-(Batch 2). Explanations (points breakdown, reason codes, SHAP values) are
-also Batch 2; see the roadmap.
+band, limit or review assignment. Risk bands, review flags and the system
+suggestion belong to the risk rules, and the recommendation belongs to the
+analyst ([risk-rules-and-review.md](../architecture/risk-rules-and-review.md);
+Batch 2). Explanations (points breakdown, reason codes, SHAP values) are also
+Batch 2: they will be computed from a loaded bundle through a separate
+interface that leaves this scoring contract unchanged
+([modeling-strategy.md](modeling-strategy.md#9-explainability)).
 
 ## 7. Training-serving parity
 
@@ -236,3 +241,23 @@ if parity fails.
   (`bundle`, `inference`, `contract`) imports joblib or pickle.
 - Library versions must match exactly. Upgrading xgboost, numpy or pandas
   means a new bundle.
+
+## 9. Explanations and reason codes (as built)
+
+- `explain.py`: `explain(bundle, inputs)` returns every factor with its amount.
+  Scorecard amounts are points compared with the median factor points of the
+  same applicant; baseline plus amounts reproduce the integer score exactly.
+  XGBoost amounts are exact tree contributions in log-odds of the uncalibrated
+  output; reconstruction is within 1e-3 (measured about 2.5e-6). Calibration is
+  never part of an explanation.
+- `reasons.py`: a versioned catalogue (R01–R11) and a feature classification
+  (`eligible`, `barred_protected`, `barred_pending`; an unlisted feature is
+  barred-pending). Reason codes come from the scorecard only, are netted per
+  code, and are limited to four. Barred factors stay in the full explanation with
+  `reason_eligible: false`.
+- `labels.py`: plain-language labels and value kinds for display.
+- `ScorecardRuntime.feature_points` and `PDScorer.score_matrix` were added;
+  scoring results are unchanged and all Batch 1 tests pass unmodified.
+
+Barring a factor from reason codes does not remove its influence on the
+estimate; the scorecard uses age and age-derived inputs.

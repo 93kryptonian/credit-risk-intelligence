@@ -1,45 +1,57 @@
 # Database design
 
-Status: Phase 0 design: initial PostgreSQL schema. No migrations exist.
-Alembic migrations in Phase 1 implement this design and may refine it; this
-file is updated alongside.
+Status: revised 2026-12-11 (ADR-017). A design for the PostgreSQL schema
+planned for Batch 2. It is implemented by Alembic migration `0001` (see
+"As built" at the end), which refines this design.
+
+The schema supports the actual workflow: applicants and applications, one
+current assessment per application with the results of each model, the
+analyst's review and its history, and a few reference tables. It is
+deliberately small. The Phase 0 design also had policies, decision outcomes,
+batch jobs, outcomes and monitoring snapshots, and an audit hash chain; those
+belong to deferred work.
 
 ## 1. Principles
 
 - The operational database holds **operational records only**. Kaggle source
   tables are not loaded into it.
-- **Insert-only** for predictions, feature vectors, assessments, decision
-  outcomes, review decisions, policy versions and audit events. Corrections
-  are new rows referencing old ones. Enforced by application code and by
-  revoking `UPDATE`/`DELETE` on these tables from the application role.
-- **Versioned payloads** in JSONB carry a schema or contract version column.
+- **Assessments, recommendations and review events are insert-only.**
+  Corrections are new rows that reference old ones. The application role has
+  no `UPDATE` or `DELETE` on these tables. The one exception is the
+  `is_current` flag on an assessment, flipped in the same transaction that
+  inserts its successor.
+- **Versioned payloads** (feature vector, explanations, rule trace) are JSONB
+  with a version column.
 - **Data minimisation**: no names, national IDs, phone numbers, emails or
   addresses. Applicants have a pseudonymous `external_ref`.
-- UUIDv7 primary keys (time-ordered). `timestamptz` everywhere.
+- Every recorded action carries a user. Every assessment names the exact model
+  versions and rule-set version that produced it.
+- UUIDv7 primary keys (time-ordered), `timestamptz` everywhere.
 
 ## 2. ERD
 
 ```mermaid
 erDiagram
-    USERS ||--o{ AUDIT_EVENTS : performs
+    USERS ||--o{ RECOMMENDATIONS : records
+    USERS ||--o{ REVIEW_EVENTS : performs
     APPLICANTS ||--o{ LOAN_APPLICATIONS : submits
     LOAN_APPLICATIONS ||--|| CREDIT_HISTORY_SNAPSHOTS : has
-    LOAN_APPLICATIONS ||--o{ FEATURE_VECTORS : "computed for"
-    FEATURE_VECTORS ||--o{ PREDICTIONS : scored
-    MODEL_VERSIONS ||--o{ PREDICTIONS : produced
-    PREDICTIONS ||--o| EXPLANATIONS : explained_by
-    LOAN_APPLICATIONS ||--o{ RISK_ASSESSMENTS : assessed
-    RISK_ASSESSMENTS }o--|| PREDICTIONS : "champion prediction"
-    RISK_ASSESSMENTS }o--o| PREDICTIONS : "challenger prediction"
-    RISK_ASSESSMENTS ||--o{ DECISION_OUTCOMES : decided
-    DECISION_POLICIES ||--o{ DECISION_OUTCOMES : applied
-    DECISION_OUTCOMES ||--o| REVIEW_CASES : routes
-    REVIEW_CASES ||--o{ REVIEW_DECISIONS : resolved
-    USERS ||--o{ REVIEW_DECISIONS : decides
-    BATCH_JOBS ||--o{ RISK_ASSESSMENTS : produced
-    LOAN_APPLICATIONS ||--o| LOAN_OUTCOMES : observed
-    MODEL_VERSIONS ||--o{ MONITORING_SNAPSHOTS : monitored
+    LOAN_APPLICATIONS ||--o{ CREDIT_ASSESSMENTS : assessed
+    CREDIT_ASSESSMENTS ||--|{ ASSESSMENT_MODEL_RESULTS : "has one per model"
+    MODEL_VERSIONS ||--o{ ASSESSMENT_MODEL_RESULTS : produced
+    RISK_RULE_SETS ||--o{ CREDIT_ASSESSMENTS : applied
+    CREDIT_ASSESSMENTS ||--o{ RECOMMENDATIONS : "reviewed in"
+    OVERRIDE_REASONS ||--o{ RECOMMENDATIONS : justifies
+    LOAN_APPLICATIONS ||--o{ REVIEW_EVENTS : history
 
+    USERS {
+        uuid id PK
+        text username UK
+        text password_hash
+        text role
+        bool active
+        timestamptz created_at
+    }
     APPLICANTS {
         uuid id PK
         text external_ref UK
@@ -48,6 +60,7 @@ erDiagram
     }
     LOAN_APPLICATIONS {
         uuid id PK
+        text reference UK
         uuid applicant_id FK
         text product
         numeric credit_amount
@@ -56,6 +69,7 @@ erDiagram
         jsonb attributes
         text input_schema_version
         text status
+        uuid assigned_to FK
         timestamptz submitted_at
         uuid created_by FK
     }
@@ -67,146 +81,101 @@ erDiagram
         jsonb aggregates
         text schema_version
     }
-    FEATURE_VECTORS {
-        uuid id PK
-        uuid application_id FK
-        text contract_version
-        jsonb features
-        text feature_hash
-        real completeness
-        timestamptz computed_at
-    }
     MODEL_VERSIONS {
         uuid id PK
-        text name
+        text model_id
         text version
+        text family
         text role
-        text bundle_uri
-        text bundle_sha256
+        text bundle_path
+        text manifest_sha256
         text contract_version
         text pd_contract
-        jsonb metrics
-        jsonb metadata
+        jsonb offline_metrics
+        timestamptz registered_at
         uuid registered_by FK
-        uuid approved_by FK
-        timestamptz approved_at
     }
-    PREDICTIONS {
+    RISK_RULE_SETS {
         uuid id PK
-        uuid feature_vector_id FK
+        text rule_set_key
+        int version
+        jsonb definition
+        text definition_sha256
+        bool active
+        timestamptz created_at
+        uuid created_by FK
+    }
+    CREDIT_ASSESSMENTS {
+        uuid id PK
+        uuid application_id FK
+        text input_hash
+        text model_set_hash
+        text contract_version
+        jsonb feature_vector
+        text feature_hash
+        real completeness
+        jsonb segments
+        uuid rule_set_id FK
+        text risk_band
+        jsonb review_flags
+        text system_suggestion
+        text priority_key
+        jsonb rule_trace
+        bool is_current
+        uuid superseded_by FK
+        uuid request_id
+        timestamptz created_at
+    }
+    ASSESSMENT_MODEL_RESULTS {
+        uuid id PK
+        uuid assessment_id FK
         uuid model_version_id FK
+        text role
         double raw_score
         double pd
         int scorecard_points
-        real latency_ms
-        uuid request_id
-        timestamptz created_at
+        text explanation_method
+        jsonb explanation
+        text reason_code_catalog_version
+        jsonb reason_codes
     }
-    EXPLANATIONS {
-        uuid id PK
-        uuid prediction_id FK
-        text method
-        jsonb payload
-    }
-    RISK_ASSESSMENTS {
+    RECOMMENDATIONS {
         uuid id PK
         uuid application_id FK
-        uuid champion_prediction_id FK
-        uuid challenger_prediction_id FK
-        jsonb warnings
-        uuid batch_job_id FK
-        timestamptz created_at
-    }
-    DECISION_POLICIES {
-        uuid id PK
-        text policy_key
-        int version
-        text status
-        jsonb definition
-        text definition_sha256
-        uuid created_by FK
-        uuid approved_by FK
-        timestamptz activated_at
-        timestamptz retired_at
-    }
-    DECISION_OUTCOMES {
-        uuid id PK
         uuid assessment_id FK
-        uuid policy_id FK
+        uuid analyst_id FK
         text recommendation
-        text risk_band
-        text determining_rule
-        jsonb rule_trace
-        bool requires_review
-        text kind
-        uuid replay_of FK
-        timestamptz evaluated_at
-    }
-    REVIEW_CASES {
-        uuid id PK
-        uuid decision_outcome_id FK
-        text status
-        text priority_key
-        date queue_period
-        uuid assigned_to FK
-        timestamptz opened_at
-    }
-    REVIEW_DECISIONS {
-        uuid id PK
-        uuid review_case_id FK
-        uuid reviewer_id FK
-        text final_decision
+        text system_suggestion
         bool is_override
-        text override_reason_code
-        text comment
-        timestamptz decided_at
+        text override_reason_code FK
+        text justification
+        text notes
+        timestamptz recorded_at
     }
-    BATCH_JOBS {
-        uuid id PK
-        text status
-        uuid model_version_id FK
-        uuid policy_id FK
-        int rows_total
-        int rows_failed
-        jsonb summary
-        uuid submitted_by FK
-        timestamptz created_at
-        timestamptz finished_at
-    }
-    LOAN_OUTCOMES {
-        uuid application_id PK
-        bool defaulted
-        text source
-        timestamptz observed_at
-    }
-    MONITORING_SNAPSHOTS {
-        uuid id PK
-        uuid model_version_id FK
-        text metric
-        date window_start
-        date window_end
-        double value
-        jsonb details
-    }
-    AUDIT_EVENTS {
-        bigint id PK
-        timestamptz occurred_at
-        uuid actor_id FK
-        text action
-        text entity_type
-        uuid entity_id
-        uuid request_id
-        jsonb details
-        bytea prev_hash
-        bytea hash
-    }
-    USERS {
-        uuid id PK
-        text username UK
-        text password_hash
-        text_array roles
+    OVERRIDE_REASONS {
+        text code PK
+        text description
         bool active
-        timestamptz created_at
+    }
+    DEMO_HISTORY_PROFILES {
+        text profile_key PK
+        text label
+        text description
+        jsonb aggregates
+        text schema_version
+        bool active
+    }
+    REVIEW_EVENTS {
+        bigint id PK
+        uuid application_id FK
+        uuid assessment_id FK
+        uuid actor_id FK
+        text event_type
+        uuid recommendation_id FK
+        text text
+        jsonb details
+        uuid request_id
+        timestamptz occurred_at
     }
 ```
 
@@ -214,69 +183,115 @@ erDiagram
 
 | Table | Key constraints and indexes | Notes |
 |---|---|---|
-| `loan_applications` | idx `(status, submitted_at)`; `status` enum check | `attributes` validated against `input_schema_version` before insert |
-| `credit_history_snapshots` | unique `application_id`; check `as_of` ≤ application `submitted_at` (enforced in service; trigger optional) | Stand-in for a bureau pull |
-| `feature_vectors` | idx `(application_id)`; `feature_hash` | Exactly what the model saw |
-| `model_versions` | unique `(name, version)`; partial unique index: one `role = 'champion'` per name | Serving source of truth for bundles |
-| `predictions` | idx `(model_version_id, created_at)` | Monitoring reads here |
-| `decision_policies` | unique `(policy_key, version)`; partial unique index: one `status = 'ACTIVE'` per key; check `approved_by <> created_by` | `definition_sha256` stored with each outcome via FK |
-| `decision_outcomes` | idx `(assessment_id)`; `kind` in (`DECISION`, `REPLAY`, `SIMULATION`) | Replays never replace the original |
-| `review_cases` | unique `decision_outcome_id`; idx `(queue_period, status, priority_key)` | Capacity selection operates per `queue_period` |
-| `review_decisions` | check: `is_override` implies reason and comment present | Insert-only |
-| `loan_outcomes` | `source` in (`simulated_holdout`, …) | Separate table; scoring code has no read access |
-| `audit_events` | `bigserial`; idx `(entity_type, entity_id)`, `(occurred_at)` | Hash chain (R2): `hash = sha256(prev_hash ‖ canonical(event))` |
+| `users` | unique `username`; `role` in (`analyst`, `administrator`) | argon2id hash only |
+| `loan_applications` | unique `reference`; idx `(status, submitted_at)`; idx `(assigned_to)`; `status` check | `status` is the one mutable current-state column, always changed together with a `review_events` row. `attributes` is validated against `input_schema_version` before insert |
+| `credit_history_snapshots` | unique `application_id`; `as_of` ≤ application `submitted_at` (enforced in the service) | Stand-in for a bureau pull |
+| `model_versions` | unique `(model_id, version)`; partial unique indexes: at most one `role = 'champion'` and one `role = 'challenger'` | `manifest_sha256` is the trusted digest the loader verifies against; `bundle_path` is relative to the configured bundle directory. Rows are registered by an administrator action, with no approval workflow. `offline_metrics` copies the bundle's holdout metrics for the model information screen |
+| `risk_rule_sets` | unique `(rule_set_key, version)`; partial unique index: one `active` version per key | Versions are immutable; only the `active` flag moves. See [risk-rules-and-review.md](../architecture/risk-rules-and-review.md) |
+| `credit_assessments` | **unique `(application_id, input_hash, model_set_hash, rule_set_id)`**; **partial unique index on `(application_id)` where `is_current`**; idx `(risk_band, created_at)` | `input_hash` is the SHA-256 of the validated inputs and the contract version. `model_set_hash` is the SHA-256 of the champion and challenger model-version IDs in use, so a new model version is a new key. `segments` holds the derived groups (information provided, income band, age band, contract type) for analytics |
+| `assessment_model_results` | unique `(assessment_id, role)`; idx `(model_version_id)` | One row for the champion and, if configured, one for the challenger. `explanation` and `reason_codes` are stored as computed, with method and catalog versions, so the screen shows exactly what was produced |
+| `recommendations` | check: `is_override` implies `override_reason_code` and `justification` are present; idx `(application_id, recorded_at)` | Insert-only. Stores the suggestion at the time, so the override flag stays explainable |
+| `override_reasons` | primary key `code` | Small controlled list |
+| `demo_history_profiles` | primary key `profile_key`; `schema_version` must equal the contract version the aggregates follow | Reference table of a few **synthetic** credit-history aggregate sets (for example thin file, clean record, recent delinquency, heavy utilisation) seeded with the database. The application form (decision D4) selects one by key. On submission its aggregates are **copied** into the application's `credit_history_snapshots` row with `source = 'demo_profile:<key>'`, so later edits to a profile never change a stored application. No row is derived from competition data. Not linked by foreign key on purpose: the snapshot is a copy |
+| `review_events` | `bigserial`; idx `(application_id, occurred_at)` | Insert-only timeline: submitted, scored, scoring failed, taken, released, note added, information requested, recommendation recorded. `details` never holds applicant attribute values |
 
-## 4. Initial DDL sketch (illustrative)
+### How duplicate and inconsistent records are prevented
+
+- Scoring the same application with the same inputs, model versions and rule
+  set again finds the existing assessment by the unique key and returns it.
+- Changed inputs, or a different model or rule-set version, create a new
+  assessment; in one transaction the previous one's `is_current` becomes false
+  and `superseded_by` points to the new row.
+- If the matching assessment exists but was superseded (inputs changed and
+  then changed back), it becomes current again and the other is superseded;
+  nothing is inserted twice.
+- The partial unique index guarantees at most one current assessment per
+  application, even under concurrent requests.
+- An assessment is inserted with all its model results in one transaction, so
+  there is never an assessment without them.
+- A recommendation references the assessment that was current when the analyst
+  recorded it. If the assessment has been superseded since, the recommendation
+  is rejected with a clear message and the analyst reviews the new one.
+
+## 4. DDL sketch (illustrative)
 
 ```sql
-CREATE TYPE recommendation AS ENUM ('APPROVE', 'REFER', 'DECLINE');
-
-CREATE TABLE decision_policies (
-    id                uuid PRIMARY KEY,
-    policy_key        text NOT NULL,
-    version           integer NOT NULL,
-    status            text NOT NULL CHECK (status IN ('DRAFT','APPROVED','ACTIVE','RETIRED')),
-    definition        jsonb NOT NULL,
-    definition_sha256 text NOT NULL,
-    created_by        uuid NOT NULL REFERENCES users(id),
-    approved_by       uuid REFERENCES users(id),
-    activated_at      timestamptz,
-    retired_at        timestamptz,
-    UNIQUE (policy_key, version),
-    CHECK (approved_by IS NULL OR approved_by <> created_by)
+CREATE TABLE credit_assessments (
+    id                 uuid PRIMARY KEY,
+    application_id     uuid NOT NULL REFERENCES loan_applications(id),
+    input_hash         text NOT NULL,
+    model_set_hash     text NOT NULL,
+    contract_version   text NOT NULL,
+    feature_vector     jsonb NOT NULL,
+    feature_hash       text NOT NULL,
+    completeness       real NOT NULL CHECK (completeness BETWEEN 0 AND 1),
+    segments           jsonb NOT NULL DEFAULT '{}',
+    rule_set_id        uuid NOT NULL REFERENCES risk_rule_sets(id),
+    risk_band          text NOT NULL,
+    review_flags       jsonb NOT NULL DEFAULT '[]',
+    system_suggestion  text NOT NULL CHECK (system_suggestion IN ('APPROVE','REFER','DECLINE')),
+    priority_key       text NOT NULL,
+    rule_trace         jsonb NOT NULL,
+    is_current         boolean NOT NULL DEFAULT true,
+    superseded_by      uuid REFERENCES credit_assessments(id),
+    request_id         uuid,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (application_id, input_hash, model_set_hash, rule_set_id)
 );
-CREATE UNIQUE INDEX one_active_policy ON decision_policies (policy_key) WHERE status = 'ACTIVE';
+CREATE UNIQUE INDEX one_current_assessment
+    ON credit_assessments (application_id) WHERE is_current;
 
-CREATE TABLE decision_outcomes (
-    id               uuid PRIMARY KEY,
-    assessment_id    uuid NOT NULL REFERENCES risk_assessments(id),
-    policy_id        uuid NOT NULL REFERENCES decision_policies(id),
-    recommendation   recommendation NOT NULL,
-    risk_band        text NOT NULL,
-    determining_rule text NOT NULL,
-    rule_trace       jsonb NOT NULL,
-    requires_review  boolean NOT NULL,
-    kind             text NOT NULL DEFAULT 'DECISION' CHECK (kind IN ('DECISION','REPLAY','SIMULATION')),
-    replay_of        uuid REFERENCES decision_outcomes(id),
-    evaluated_at     timestamptz NOT NULL
+CREATE TABLE recommendations (
+    id                   uuid PRIMARY KEY,
+    application_id       uuid NOT NULL REFERENCES loan_applications(id),
+    assessment_id        uuid NOT NULL REFERENCES credit_assessments(id),
+    analyst_id           uuid NOT NULL REFERENCES users(id),
+    recommendation       text NOT NULL CHECK (recommendation IN ('APPROVE','DECLINE','REQUEST_INFORMATION')),
+    system_suggestion    text NOT NULL,
+    is_override          boolean NOT NULL,
+    override_reason_code text REFERENCES override_reasons(code),
+    justification        text,
+    notes                text,
+    recorded_at          timestamptz NOT NULL DEFAULT now(),
+    CHECK (NOT is_override OR (override_reason_code IS NOT NULL AND justification IS NOT NULL AND length(trim(justification)) > 0))
 );
 ```
-
-The `status` column on `decision_policies` is the one mutable field on a
-versioned table. Lifecycle transitions are audited.
 
 ## 5. Retention (proposed defaults, to be confirmed)
 
 | Data | Retention | Rationale |
 |---|---|---|
-| Audit events, decisions, predictions | Life of the deployment | Reproducibility and audit demonstration |
+| Assessments, recommendations, review events | Life of the deployment | Traceability |
 | Synthetic applicants and applications | Life of the deployment | No personal data |
-| Imported dataset rows | Deleted on request with a purge command | Respect dataset terms; local use only |
-| Batch upload files | Deleted after the job completes; results kept | Minimise stored raw input |
+| Imported dataset rows (local use) | Deleted on request with a purge command | Respect the dataset's terms; local use only |
 
 ## 6. Analytical access
 
-Portfolio and monitoring queries run on PostgreSQL views and
-`monitoring_snapshots`. At the expected scale (tens to hundreds of thousands
-of assessments) this needs no separate analytical store. DuckDB is
-reconsidered only if measured query times say so.
+Dashboard and portfolio queries run on PostgreSQL views over
+`credit_assessments`, `recommendations` and `review_events`. At the expected
+scale (thousands to hundreds of thousands of assessments) this needs no
+separate analytical store. Offline holdout metrics shown on the model
+information screen come from `model_versions.offline_metrics`, not from live
+queries.
+
+## 7. As built
+
+Tables: `users`, `applicants`, `loan_applications`, `credit_history_snapshots`,
+`demo_history_profiles`, `model_versions`, `risk_rule_sets`,
+`credit_assessments`, `assessment_model_results`, `override_reasons`,
+`recommendations`, `review_events`.
+
+- Reference sequences `applicant_ref_seq` and `application_ref_seq` give the
+  pseudonymous references (`APL-…`, `APP-…`). No names, contact details or
+  identity numbers are stored.
+- **Insert-only** `recommendations`, `review_events` and
+  `assessment_model_results`: triggers reject `UPDATE` and `DELETE`.
+  `credit_assessments` rejects deletes and allows changes to `is_current` and
+  `superseded_by` only.
+- **No duplicate assessments**: unique `(application_id, input_hash,
+  model_set_hash, rule_set_id)`, plus a partial unique index allowing one
+  `is_current` assessment per application. When inputs, models and rules match
+  an earlier assessment again, that assessment is made current again.
+- Explanations and reason codes are stored as JSONB with the model result, as
+  computed at assessment time, including the bundle digest and method versions.
+- The migration was verified to upgrade, downgrade and upgrade again.

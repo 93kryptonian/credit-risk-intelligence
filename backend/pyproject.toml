@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "creditrisk-backend"
+version = "0.1.0"
+description = "FastAPI backend for CreditRisk Intelligence"
+license = "MIT"
+authors = [{ name = "Kal" }]
+requires-python = ">=3.11,<3.12"
+# creditrisk-ml pins numpy, pandas, xgboost and scikit-learn; install it first.
+dependencies = [
+    "fastapi==0.168.3",
+    "uvicorn==0.58.0",
+    "sqlalchemy==2.1.10",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.10",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "pyjwt==2.15.1",
+    "argon2-cffi==25.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.1.1", "pytest-cov==7.1.0", "httpx==0.29.0", "ruff==0.17.1"]
+
+[project.scripts]
+creditrisk-admin = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F"]
+# Long prose strings are fine; `ruff format` owns code layout.
+ignore = ["E501"]

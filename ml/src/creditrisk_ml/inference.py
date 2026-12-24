@@ -92,6 +92,13 @@ class PDScorer:
             return []
         validated = self.contract.validate(inputs)
         matrix = self.contract.build_model_matrix(validated.frame)
+        return self.score_matrix(validated, matrix, ids)
+
+    def score_matrix(self, validated, matrix: pd.DataFrame, ids: Sequence[str]) -> List[ScoreResult]:
+        """Score rows that were already validated and turned into a model
+        matrix by this bundle's contract (:meth:`score` does exactly that, then
+        calls this). Lets a caller reuse the matrix, for example to explain the
+        same rows without deriving features twice."""
         raw, pd_values = self.raw_and_pd(matrix)
         scored_at = self._clock()
         bundle = self.bundle

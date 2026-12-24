@@ -276,13 +276,21 @@ class ScorecardRuntime:
     def feature_names(self) -> List[str]:
         return [str(f["name"]) for f in self.features]
 
-    def points(self, X: pd.DataFrame) -> np.ndarray:
-        """Official integer score: base score + the integer points of each bin."""
-        total = np.full(len(X), float(self.base_score), dtype=np.float64)
-        for feature in self.features:
+    def feature_points(self, X: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+        """Integer points and bin index of every scorecard feature, per row.
+
+        Returns ``(points, bins)``, both of shape ``(n_rows, n_features)`` in
+        :attr:`feature_names` order. ``bins`` is the value-bin index, or -1 for
+        the missing-value bin. :meth:`points` is the base score plus the row
+        sum of ``points``, so a score and its breakdown share one calculation.
+        """
+        n_rows, n_features = len(X), len(self.features)
+        points = np.zeros((n_rows, n_features), dtype=np.float64)
+        bins = np.full((n_rows, n_features), -1, dtype=np.int64)
+        for j, feature in enumerate(self.features):
             values = X[feature["name"]].to_numpy(dtype=np.float64)
             bin_points = np.asarray(feature["points"], dtype=np.float64)
-            points = np.full(len(X), float(feature["missing_points"]))
+            column = np.full(n_rows, float(feature["missing_points"]))
             observed = ~np.isnan(values)
             if observed.any():
                 codes = np.clip(
@@ -292,8 +300,17 @@ class ScorecardRuntime:
                     0,
                     len(bin_points) - 1,
                 )
-                points[observed] = bin_points[codes]
-            total += points
+                column[observed] = bin_points[codes]
+                bins[observed, j] = codes
+            points[:, j] = column
+        return points, bins
+
+    def points(self, X: pd.DataFrame) -> np.ndarray:
+        """Official integer score: base score + the integer points of each bin."""
+        feature_points, _ = self.feature_points(X)
+        total = np.full(len(X), float(self.base_score), dtype=np.float64)
+        for j in range(feature_points.shape[1]):  # same summation order as before
+            total += feature_points[:, j]
         return total
 
 
